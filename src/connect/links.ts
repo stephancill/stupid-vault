@@ -122,7 +122,7 @@ export async function disconnectProvider(params: {
   const database = await db();
   await database
     .query(
-      "UPDATE linked_accounts SET status = 'revoked', revoked_at = ? WHERE user_id = ? AND provider = ? AND status = 'active';"
+      "UPDATE linked_accounts SET status = 'revoked', revoked_at = ?, refresh_token_ciphertext = X'', credential_epk = NULL WHERE user_id = ? AND provider = ? AND status = 'active';"
     )
     .run(new Date().toISOString(), params.userId, params.provider);
 }

@@ -277,7 +277,7 @@ export async function migrateLegacyCredentials(
       // Unreadable legacy credential: force a reconnect rather than keep it.
       await database
         .query(
-          "UPDATE linked_accounts SET status = 'revoked', revoked_at = ? WHERE id = ?;"
+          "UPDATE linked_accounts SET status = 'revoked', revoked_at = ?, refresh_token_ciphertext = X'', credential_epk = NULL WHERE id = ?;"
         )
         .run(nowIso(), row.id);
       failed++;
@@ -323,7 +323,7 @@ export async function revokeUndecryptableCredentials(
     .run(userId, CREDENTIAL_ENC_VERSION);
   const res = await database
     .query(
-      "UPDATE linked_accounts SET status = 'revoked', revoked_at = ? WHERE user_id = ? AND enc_version = ? AND status = 'active';"
+      "UPDATE linked_accounts SET status = 'revoked', revoked_at = ?, refresh_token_ciphertext = X'', credential_epk = NULL WHERE user_id = ? AND enc_version = ? AND status = 'active';"
     )
     .run(nowIso(), userId, CREDENTIAL_ENC_VERSION);
   return res.changes ?? 0;

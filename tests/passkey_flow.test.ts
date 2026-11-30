@@ -47,6 +47,7 @@ const GITHUB_TOKEN = "gho_test_token";
 let prevEnv: Env;
 const realFetch = globalThis.fetch;
 const upstreamAuthHeaders: string[] = [];
+const upstreamBodies: string[] = [];
 const pushes: Array<{ url: string; headers: Headers; body: Uint8Array }> = [];
 // Cloudflare OAuth stub: token endpoint form bodies and upstream auth headers.
 const cloudflareTokenRequests: URLSearchParams[] = [];
@@ -119,6 +120,9 @@ beforeAll(() => {
     if (url.hostname === "api.github.com") {
       upstreamAuthHeaders.push(
         new Headers(init?.headers).get("authorization") ?? ""
+      );
+      upstreamBodies.push(
+        init?.body ? new TextDecoder().decode(init.body as Uint8Array) : ""
       );
       return new Response(JSON.stringify({ login: "octocat" }), {
         status: 200,
@@ -458,6 +462,53 @@ test("proxy request: passkey approval unlocks, executes once, rotates", async ()
 
   // Second execute is rejected as before.
   expect((await execute("pb_flow_a", requestId)).status).toBe(410);
+});
+
+test("proxy request body reaches upstream and is not kept afterwards", async () => {
+  await resetDb();
+  const userId = await signUpWithKey("pb_flow_body");
+  await saveLinkedCredential({
+    userId,
+    provider: "github",
+    providerUserId: "unknown",
+    scopes: "repo",
+    plaintext: GITHUB_TOKEN,
+  });
+
+  const issue = { title: "private title", body: "private body" };
+  const created = await postJson(
+    "/v1/proxy/request",
+    {
+      upstream_url: "https://api.github.com/repos/o/r/issues",
+      method: "POST",
+      body: issue,
+    },
+    { authorization: "Bearer pb_flow_body", "x-forwarded-for": "203.0.113.7" }
+  );
+  expect(created.status).toBe(200);
+  const requestId = created.json.request_id as string;
+  const approved = await approveViaPage({
+    kind: "proxy",
+    id: requestId,
+    options: { mode: "once" },
+  });
+  expect(approved.status).toBe(200);
+
+  upstreamBodies.length = 0;
+  expect((await execute("pb_flow_body", requestId)).status).toBe(200);
+  expect(upstreamBodies.map((b) => JSON.parse(b))).toEqual([issue]);
+
+  const database = await db();
+  const row = (await database
+    .query(
+      "SELECT request_headers_json, request_body_base64 FROM proxy_requests WHERE id = ?;"
+    )
+    .get(requestId)) as {
+    request_headers_json: string | null;
+    request_body_base64: string | null;
+  };
+  expect(row.request_headers_json).toBeNull();
+  expect(row.request_body_base64).toBeNull();
 });
 
 test("approval challenge is single use and the DEK must match", async () => {

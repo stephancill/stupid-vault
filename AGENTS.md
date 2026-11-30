@@ -217,6 +217,8 @@ See `docs/PWA_PUSH.md`.
 - Credentials are encrypted to the user's passkey-held key; `APP_SECRET` only protects short-lived grants and legacy rows.
 - Keep upstream allowlists strict (hosts + https).
 - Prefer narrow reads and small payloads; broker enforces size limits.
+- Don't keep payloads or secrets once a request or session is finished: clear
+  them when it is executed, denied, expired or closed (the sweepers back this up).
 
 ## Testing Notes
 

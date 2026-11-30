@@ -397,12 +397,29 @@ async function markExpired(target: ApprovalTarget): Promise<void> {
   const database = await db();
   const table = tableFor(target.kind);
   const extra =
-    target.kind === "proxy" ? ", error_code = 'APPROVAL_EXPIRED'" : "";
+    (target.kind === "proxy" ? ", error_code = 'APPROVAL_EXPIRED'" : "") +
+    finishedScrubColumns(target.kind);
   await database
     .query(
       `UPDATE ${table} SET status = 'EXPIRED', updated_at = ?${extra} WHERE id = ? AND status = 'PENDING_APPROVAL';`
     )
     .run(nowIso(), target.id);
+}
+
+// Stored payloads and secrets a target no longer needs once it is denied or
+// expired (the sweepers also clear these for any path that misses them).
+function finishedScrubColumns(kind: ApprovalKind): string {
+  switch (kind) {
+    case "proxy":
+      return ", request_headers_json = NULL, request_body_base64 = NULL";
+    case "git":
+      return ", session_secret_ciphertext = NULL";
+    case "release":
+      return ", session_secret_ciphertext = NULL, asc_jwt_ciphertext = NULL";
+    case "email":
+    case "release_policy":
+      return "";
+  }
 }
 
 function tableFor(kind: ApprovalKind): string {
@@ -743,7 +760,9 @@ approveRouter.post("/:kind/:id/deny", requireSessionJson, async (c) => {
   }
 
   const database = await db();
-  const extra = target.kind === "proxy" ? ", error_code = 'DENIED'" : "";
+  const extra =
+    (target.kind === "proxy" ? ", error_code = 'DENIED'" : "") +
+    finishedScrubColumns(target.kind);
   const res = await database
     .query(
       `UPDATE ${tableFor(target.kind)} SET status = 'DENIED', updated_at = ?${extra} WHERE id = ? AND user_id = ? AND status = 'PENDING_APPROVAL';`

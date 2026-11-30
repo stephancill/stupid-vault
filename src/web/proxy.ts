@@ -321,15 +321,17 @@ proxyRouter.post("/requests/:id/execute", requireApiKey, async (c) => {
   if (Number.isFinite(exp) && Date.now() > exp) {
     await database
       .query(
-        "UPDATE proxy_requests SET status = 'EXPIRED', updated_at = ?, error_code = 'APPROVAL_EXPIRED' WHERE id = ? AND status = 'APPROVED';"
+        "UPDATE proxy_requests SET status = 'EXPIRED', updated_at = ?, error_code = 'APPROVAL_EXPIRED', request_headers_json = NULL, request_body_base64 = NULL WHERE id = ? AND status = 'APPROVED';"
       )
       .run(new Date().toISOString(), row.id);
     return c.json({ error: "approval_expired", request_id: row.id }, 408);
   }
 
+  // Execute is single-use, so the claim also wipes the stored request payload
+  // (it may hold user content); `row` keeps the copy this execution needs.
   const claimRun = await database
     .query(
-      "UPDATE proxy_requests SET status = 'EXECUTING', updated_at = ? WHERE id = ? AND status = 'APPROVED' AND api_key_id = ?;"
+      "UPDATE proxy_requests SET status = 'EXECUTING', updated_at = ?, request_headers_json = NULL, request_body_base64 = NULL WHERE id = ? AND status = 'APPROVED' AND api_key_id = ?;"
     )
     .run(new Date().toISOString(), row.id, auth.apiKeyId);
 

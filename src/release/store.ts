@@ -293,6 +293,8 @@ export async function takeSessionSecretCiphertext(
   return (res.changes ?? 0) === 1 ? row.session_secret_ciphertext : null;
 }
 
+const RELEASE_FINISHED_STATUSES = new Set(["CLOSED", "EXPIRED", "DENIED"]);
+
 export async function setReleaseSessionStatus(params: {
   id: string;
   from: string[];
@@ -301,9 +303,13 @@ export async function setReleaseSessionStatus(params: {
 }): Promise<boolean> {
   const database = await db();
   const placeholders = params.from.map(() => "?").join(", ");
+  // A finished session's secret and ASC JWT are never used again.
+  const scrub = RELEASE_FINISHED_STATUSES.has(params.status)
+    ? ", asc_jwt_ciphertext = NULL, session_secret_ciphertext = NULL"
+    : "";
   const res = await database
     .query(
-      `UPDATE release_sessions SET status = ?, updated_at = ?, expires_at = COALESCE(?, expires_at) WHERE id = ? AND status IN (${placeholders});`
+      `UPDATE release_sessions SET status = ?, updated_at = ?, expires_at = COALESCE(?, expires_at)${scrub} WHERE id = ? AND status IN (${placeholders});`
     )
     .run(
       params.status,
@@ -467,7 +473,7 @@ export async function sweepReleaseState(): Promise<void> {
   ).toISOString();
   await database
     .query(
-      "UPDATE release_sessions SET status = 'EXPIRED', updated_at = ? WHERE status = 'PENDING_APPROVAL' AND approval_expires_at < ?;"
+      "UPDATE release_sessions SET status = 'EXPIRED', updated_at = ?, session_secret_ciphertext = NULL WHERE status = 'PENDING_APPROVAL' AND approval_expires_at < ?;"
     )
     .run(now, now);
   await database
@@ -475,6 +481,12 @@ export async function sweepReleaseState(): Promise<void> {
       "UPDATE release_sessions SET status = 'CLOSED', updated_at = ?, asc_jwt_ciphertext = NULL, session_secret_ciphertext = NULL WHERE status IN ('APPROVED', 'ACTIVE') AND (expires_at < ? OR COALESCE(last_activity_at, updated_at) < ?);"
     )
     .run(now, now, idleBefore);
+  // Finished sessions keep no secrets, whichever path finished them.
+  await database
+    .query(
+      "UPDATE release_sessions SET asc_jwt_ciphertext = NULL, session_secret_ciphertext = NULL WHERE status IN ('CLOSED', 'EXPIRED', 'DENIED') AND (asc_jwt_ciphertext IS NOT NULL OR session_secret_ciphertext IS NOT NULL);"
+    )
+    .run();
   await database
     .query(
       "UPDATE release_policies SET status = 'EXPIRED', updated_at = ? WHERE status = 'PENDING_APPROVAL' AND approval_expires_at < ?;"
