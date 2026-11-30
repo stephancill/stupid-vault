@@ -16,6 +16,20 @@ export const RELEASE_APPROVAL_TTL_MS = 10 * 60_000;
 export const RELEASE_SESSION_MAX_MS = 45 * 60_000;
 export const RELEASE_SESSION_IDLE_MS = 15 * 60_000;
 
+export type ReleaseKind = "testflight" | "developer-id";
+export const RELEASE_KINDS: ReleaseKind[] = ["testflight", "developer-id"];
+
+export function releaseKind(value: string): ReleaseKind {
+  if (value === "testflight" || value === "developer-id") return value;
+  throw new Error(`unknown release kind ${value}`);
+}
+
+// Developer ID signs every nested component separately (an app with Sparkle is
+// seven signatures, plus its DMG), so a session gets this many, not one per
+// bundle.
+export const DEVELOPER_ID_MAX_SIGNATURES = 32;
+export const DEVELOPER_ID_MAX_SUBMISSIONS = 4;
+
 export type ReleasePolicyRow = {
   id: string;
   user_id: string;
@@ -24,10 +38,14 @@ export type ReleasePolicyRow = {
   ref: string;
   bundle_ids_json: string;
   framework_ids_json: string;
+  kind: string;
   status: string;
   created_at: string;
   approval_expires_at: string;
 };
+
+const POLICY_COLUMNS =
+  "id, user_id, repository, workflow_path, ref, bundle_ids_json, framework_ids_json, kind, status, created_at, approval_expires_at";
 
 export async function createReleasePolicy(params: {
   userId: string;
@@ -38,13 +56,14 @@ export async function createReleasePolicy(params: {
   // Embedded frameworks' CodeDirectory identifiers the policy also lets a
   // release sign (no profile, never an App Store Connect bundle).
   frameworkIds?: string[];
+  kind: ReleaseKind;
 }): Promise<string> {
   const id = ulid();
   const now = nowIso();
   const database = await db();
   await database
     .query(
-      "INSERT INTO release_policies (id, user_id, repository, workflow_path, ref, bundle_ids_json, framework_ids_json, status, created_at, updated_at, approval_expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', ?, ?, ?);"
+      "INSERT INTO release_policies (id, user_id, repository, workflow_path, ref, bundle_ids_json, framework_ids_json, kind, status, created_at, updated_at, approval_expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', ?, ?, ?);"
     )
     .run(
       id,
@@ -54,6 +73,7 @@ export async function createReleasePolicy(params: {
       params.ref,
       JSON.stringify(params.bundleIds),
       JSON.stringify(params.frameworkIds ?? []),
+      params.kind,
       now,
       now,
       new Date(Date.now() + RELEASE_APPROVAL_TTL_MS).toISOString()
@@ -67,7 +87,7 @@ export async function listReleasePolicies(
   const database = await db();
   return database
     .query(
-      "SELECT id, user_id, repository, workflow_path, ref, bundle_ids_json, framework_ids_json, status, created_at, approval_expires_at FROM release_policies WHERE user_id = ? AND status IN ('ACTIVE', 'PENDING_APPROVAL') ORDER BY created_at DESC;"
+      `SELECT ${POLICY_COLUMNS} FROM release_policies WHERE user_id = ? AND status IN ('ACTIVE', 'PENDING_APPROVAL') ORDER BY created_at DESC;`
     )
     .all<ReleasePolicyRow>(userId);
 }
@@ -77,27 +97,42 @@ export async function getReleasePolicy(
 ): Promise<ReleasePolicyRow | null> {
   const database = await db();
   return (await database
-    .query(
-      "SELECT id, user_id, repository, workflow_path, ref, bundle_ids_json, framework_ids_json, status, created_at, approval_expires_at FROM release_policies WHERE id = ?;"
-    )
+    .query(`SELECT ${POLICY_COLUMNS} FROM release_policies WHERE id = ?;`)
     .get(id)) as ReleasePolicyRow | null;
 }
 
+// True when a policy's ref names `ref`: exactly, or as a prefix when the
+// policy's ref ends in `*` (refs/tags/v* for tag-push releases).
+export function policyRefMatches(params: {
+  policyRef: string;
+  ref: string;
+}): boolean {
+  if (params.policyRef.endsWith("*")) {
+    return params.ref.startsWith(params.policyRef.slice(0, -1));
+  }
+  return params.policyRef === params.ref;
+}
+
+// The active policy for a workflow run. An exact ref wins over a pattern; of
+// several matching patterns the longest (most specific) wins.
 export async function findActivePolicy(params: {
   repository: string;
   workflowPath: string;
   ref: string;
 }): Promise<ReleasePolicyRow | null> {
   const database = await db();
-  return (await database
+  const candidates = await database
     .query(
-      "SELECT id, user_id, repository, workflow_path, ref, bundle_ids_json, framework_ids_json, status, created_at, approval_expires_at FROM release_policies WHERE repository = ? AND workflow_path = ? AND ref = ? AND status = 'ACTIVE';"
+      `SELECT ${POLICY_COLUMNS} FROM release_policies WHERE repository = ? AND workflow_path = ? AND status = 'ACTIVE';`
     )
-    .get(
-      params.repository,
-      params.workflowPath,
-      params.ref
-    )) as ReleasePolicyRow | null;
+    .all<ReleasePolicyRow>(params.repository, params.workflowPath);
+  const matching = candidates
+    .filter((p) => policyRefMatches({ policyRef: p.ref, ref: params.ref }))
+    .sort((a, b) => {
+      const exact = Number(b.ref === params.ref) - Number(a.ref === params.ref);
+      return exact !== 0 ? exact : b.ref.length - a.ref.length;
+    });
+  return matching[0] ?? null;
 }
 
 // Activates a pending policy, replacing an active one for the same workflow.
@@ -154,6 +189,7 @@ export type ReleaseSessionRow = {
   actor: string;
   bundle_ids_json: string;
   framework_ids_json: string;
+  kind: string;
   version: string;
   build_number: string;
   status: string;
@@ -169,10 +205,12 @@ export type ReleaseSessionRow = {
   build_upload_ids_json: string;
   build_upload_file_ids_json: string;
   signed_bundle_ids_json: string;
+  signature_count: number;
+  notary_submission_ids_json: string;
 };
 
 const SESSION_COLUMNS =
-  "id, user_id, policy_id, repository, workflow_ref, ref, sha, run_id, run_attempt, actor, bundle_ids_json, framework_ids_json, version, build_number, status, created_at, approval_expires_at, expires_at, last_activity_at, session_secret_hash, secret_delivered_at, app_ids_json, bundle_resource_ids_json, build_ids_json, build_upload_ids_json, build_upload_file_ids_json, signed_bundle_ids_json";
+  "id, user_id, policy_id, repository, workflow_ref, ref, sha, run_id, run_attempt, actor, bundle_ids_json, framework_ids_json, version, build_number, status, created_at, approval_expires_at, expires_at, last_activity_at, session_secret_hash, secret_delivered_at, app_ids_json, bundle_resource_ids_json, build_ids_json, build_upload_ids_json, build_upload_file_ids_json, signed_bundle_ids_json, kind, signature_count, notary_submission_ids_json";
 
 export async function createReleaseSession(params: {
   userId: string;
@@ -187,6 +225,7 @@ export async function createReleaseSession(params: {
   bundleIds: string[];
   // Copied from the policy, so the approval covers exactly these.
   frameworkIds: string[];
+  kind: ReleaseKind;
   version: string;
   buildNumber: string;
 }): Promise<{ sessionId: string; approvalExpiresAt: string }> {
@@ -199,7 +238,7 @@ export async function createReleaseSession(params: {
   const database = await db();
   await database
     .query(
-      `INSERT INTO release_sessions (id, user_id, policy_id, repository, workflow_ref, ref, sha, run_id, run_attempt, actor, bundle_ids_json, framework_ids_json, version, build_number, status, created_at, updated_at, approval_expires_at, session_secret_hash, session_secret_ciphertext) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', ?, ?, ?, ?, ?);`
+      `INSERT INTO release_sessions (id, user_id, policy_id, repository, workflow_ref, ref, sha, run_id, run_attempt, actor, bundle_ids_json, framework_ids_json, kind, version, build_number, status, created_at, updated_at, approval_expires_at, session_secret_hash, session_secret_ciphertext) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', ?, ?, ?, ?, ?);`
     )
     .run(
       id,
@@ -214,6 +253,7 @@ export async function createReleaseSession(params: {
       params.actor,
       JSON.stringify(params.bundleIds),
       JSON.stringify(params.frameworkIds),
+      params.kind,
       params.version,
       params.buildNumber,
       now,
@@ -335,6 +375,46 @@ export async function recordSignedBundle(params: {
       params.session.signed_bundle_ids_json
     );
   return (res.changes ?? 0) === 1;
+}
+
+// Counts a Developer ID signature; false once the session has used its cap.
+export async function recordDeveloperIdSignature(params: {
+  id: string;
+}): Promise<boolean> {
+  const database = await db();
+  const res = await database
+    .query(
+      "UPDATE release_sessions SET signature_count = signature_count + 1 WHERE id = ? AND signature_count < ?;"
+    )
+    .run(params.id, DEVELOPER_ID_MAX_SIGNATURES);
+  return (res.changes ?? 0) === 1;
+}
+
+// False once the session has created its cap of notary submissions.
+export function notarySubmissionAllowed(params: {
+  session: ReleaseSessionRow;
+}): boolean {
+  const ids = JSON.parse(params.session.notary_submission_ids_json) as string[];
+  return ids.length < DEVELOPER_ID_MAX_SUBMISSIONS;
+}
+
+export async function recordNotarySubmission(params: {
+  id: string;
+  submissionId: string;
+}): Promise<void> {
+  const database = await db();
+  const row = (await database
+    .query(
+      "SELECT notary_submission_ids_json FROM release_sessions WHERE id = ?;"
+    )
+    .get(params.id)) as { notary_submission_ids_json: string } | null;
+  const ids = JSON.parse(row?.notary_submission_ids_json ?? "[]") as string[];
+  if (ids.includes(params.submissionId)) return;
+  await database
+    .query(
+      "UPDATE release_sessions SET notary_submission_ids_json = ? WHERE id = ?;"
+    )
+    .run(JSON.stringify([...ids, params.submissionId]), params.id);
 }
 
 export async function touchReleaseSession(id: string): Promise<void> {

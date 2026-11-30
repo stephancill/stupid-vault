@@ -33,9 +33,11 @@ import { getProxyProviderForUrl } from "../proxy/providerRegistry";
 import { summarizeStoredProxyRequest, truncate } from "../proxy/summary";
 import {
   activateReleasePolicy,
+  DEVELOPER_ID_MAX_SIGNATURES,
   getReleasePolicy,
   getReleaseSession,
   RELEASE_SESSION_MAX_MS,
+  releaseKind,
   setReleaseSessionStatus,
 } from "../release/store";
 import {
@@ -45,7 +47,7 @@ import {
   sendMessagePage,
   sendPage,
 } from "./pages";
-import { APPLE_RELEASE_PROVIDER } from "./release";
+import { releaseProvider } from "./release";
 
 // Session grants are wiped when the session ends; this is a hard cap.
 const SESSION_GRANT_MAX_MS = 60 * 60_000;
@@ -229,6 +231,7 @@ async function loadTarget(
     if (!session) return null;
     const bundleIds = JSON.parse(session.bundle_ids_json) as string[];
     const frameworkIds = JSON.parse(session.framework_ids_json) as string[];
+    const developerId = session.kind === "developer-id";
     return {
       kind,
       id: session.id,
@@ -236,9 +239,11 @@ async function loadTarget(
       status: session.status,
       approvalExpiresAt: session.approval_expires_at,
       requestHash: await sha256Hex(
-        `release:${session.repository}:${session.sha}:${session.run_id}:${bundleIds.join(",")}:${session.version}:${session.build_number}${frameworkIds.length > 0 ? `:${frameworkIds.join(",")}` : ""}`
+        `release:${session.kind}:${session.repository}:${session.sha}:${session.run_id}:${bundleIds.join(",")}:${session.version}:${session.build_number}${frameworkIds.length > 0 ? `:${frameworkIds.join(",")}` : ""}`
       ),
-      heading: "TestFlight release request",
+      heading: developerId
+        ? "Developer ID release request"
+        : "TestFlight release request",
       apiKeyLabel: `GitHub Actions (${session.actor})`,
       lines: [
         ["Repository", session.repository],
@@ -255,13 +260,15 @@ async function loadTarget(
         ["Version", `${session.version} (${session.build_number})`],
       ],
       details: [
-        frameworkIds.length > 0
-          ? "Signs one build of each bundle and embedded framework with your distribution key and lets the run upload it to App Store Connect (internal TestFlight)."
-          : "Signs one build of each bundle with your distribution key and lets the run upload it to App Store Connect (internal TestFlight).",
+        developerId
+          ? `Signs up to ${DEVELOPER_ID_MAX_SIGNATURES} code signatures with your Developer ID (the app, its nested code and its disk image) and lets the run notarize them. The broker checks each is a current code signature but cannot check which app it is for, so only approve runs you started.`
+          : frameworkIds.length > 0
+            ? "Signs one build of each bundle and embedded framework with your distribution key and lets the run upload it to App Store Connect (internal TestFlight)."
+            : "Signs one build of each bundle with your distribution key and lets the run upload it to App Store Connect (internal TestFlight).",
         "The keys stay in the broker. The session ends after 45 minutes or 15 minutes without requests.",
       ],
       consentHint: null,
-      credentialProvider: APPLE_RELEASE_PROVIDER,
+      credentialProvider: releaseProvider(releaseKind(session.kind)),
       requesterIp: null,
       apiKeyId: "",
     };
@@ -279,21 +286,27 @@ async function loadTarget(
       status: policy.status,
       approvalExpiresAt: policy.approval_expires_at,
       requestHash: await sha256Hex(
-        `release_policy:${policy.repository}:${policy.workflow_path}:${policy.ref}:${bundleIds.join(",")}${frameworkIds.length > 0 ? `:${frameworkIds.join(",")}` : ""}`
+        `release_policy:${policy.kind}:${policy.repository}:${policy.workflow_path}:${policy.ref}:${bundleIds.join(",")}${frameworkIds.length > 0 ? `:${frameworkIds.join(",")}` : ""}`
       ),
       heading: "Allow CI releases",
       apiKeyLabel: "You (Releases page)",
       lines: [
         ["Repository", policy.repository],
         ["Workflow", policy.workflow_path],
-        ["Branch", policy.ref],
+        [
+          "Kind",
+          policy.kind === "developer-id" ? "Developer ID" : "TestFlight",
+        ],
+        ["Ref", policy.ref],
         ["Bundles", bundleIds.join(", ")],
         ...(frameworkIds.length > 0
           ? [["Frameworks", frameworkIds.join(", ")] as [string, string]]
           : []),
       ],
       details: [
-        "Lets this workflow ask for TestFlight releases of these bundles. Each release still needs your approval.",
+        policy.kind === "developer-id"
+          ? "Lets this workflow ask to sign and notarize these macOS apps with your Developer ID. Each release still needs your approval."
+          : "Lets this workflow ask for TestFlight releases of these bundles. Each release still needs your approval.",
         ...(frameworkIds.length > 0
           ? [
               "Releases may also sign these embedded frameworks with your distribution key, once each per release.",
@@ -819,7 +832,7 @@ approveRouter.post("/:kind/:id", requireSessionJson, async (c) => {
     return c.json(
       {
         error: "no_linked_apple_release",
-        message: "Link an Apple release credential first.",
+        message: `Link an ${target.credentialProvider ?? "Apple release"} credential first.`,
       },
       409
     );

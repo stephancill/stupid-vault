@@ -229,9 +229,108 @@ Manual trigger only (`workflow_dispatch`).
 | GitHub OIDC signing key compromised | Session requests for any policy; still need passkey approval |
 | Session URL leaked | The same as a compromised runner, until the session closes |
 
+## Developer ID: signing and notarizing macOS apps
+
+A second kind of release (`kind = 'developer-id'`, migration
+`0021_developer_id_release.sql`) signs a macOS app with the team's Developer ID
+Application certificate and notarizes it, for apps shipped outside the App
+Store. Policies and sessions carry the kind; a policy's kind decides its
+sessions', and a session only reaches the endpoints of its kind (other ones
+answer 403 `wrong_session_kind`).
+
+### Credential: `apple-developer-id`
+
+`src/apple/developerIdCredential.ts`, linked through
+`/v1/accounts/connect/apple-developer-id` (`src/web/appleDeveloperIdConnect.ts`):
+
+```json
+{
+  "teamId": "...",
+  "ascKeyId": "...",
+  "ascIssuerId": "...",
+  "ascKeyPem": "-----BEGIN PRIVATE KEY-----...",
+  "developerIdKeyPem": "-----BEGIN PRIVATE KEY-----...",
+  "developerIdCertificateId": "...",
+  "developerIdCertificate": "<base64 DER>"
+}
+```
+
+The form asks only for the team, the App Store Connect key and the Developer
+ID private key. It lists the team's `DEVELOPER_ID_APPLICATION` and
+`DEVELOPER_ID_APPLICATION_G2` certificates in App Store Connect, keeps the one
+whose public key the private key matches, and checks that its subject names the
+team. The certificate is public, so its DER is also in `metadata_json`
+(`apple_developer_id`), which `info` returns without a decrypt. The App Store
+Connect key can be the apple-release one; the Developer role can notarize.
+
+### Why the broker cannot check the bundle
+
+The signer is rcodesign (`tools/vault-codesign`, on the `apple-codesign`
+crate), not stupid-app: it already handles universal binaries, nested
+frameworks, XPC services and helper apps, the hardened runtime, secure
+timestamps and disk images. Its signing key interface hands over only the
+bytes to sign, the CMS signed attributes, not the CodeDirectory. So unlike
+TestFlight sessions, the broker cannot read the identifier or team being
+signed. That matters less than it seems: anyone who can request a signature
+could put the app's own bundle id in a CodeDirectory anyway, so a bundle check
+would not stop a malicious binary signed as the app. The passkey approval of
+each run is the gate; the checks below keep the key from signing anything but
+current code signatures, in a bounded number.
+
+### `POST <session_url>/developer-id/sign`
+
+Request `{ signedAttributes }` (base64 DER SET), response `{ signature }`
+(RSASSA-PKCS1-v1_5, SHA-256, with the Developer ID key).
+`validateDeveloperIdSigningRequest` in `src/apple/signing.ts` requires exactly
+content type (id-data), message digest (a SHA-256 digest), the cdhash plist and
+the cdhashes attribute, plus optionally a signing time within 10 minutes of
+now, single-valued and in DER order. The cdhashes attribute must name the
+message digest and the plist its first 20 bytes. Arbitrary bytes (a JWT, a
+hash) never pass. Because the broker cannot see the bundle, `vault-codesign`
+itself refuses to sign a bundle whose `CFBundleIdentifier` is not among the
+session's `bundleIds`, which catches mistakes, not attacks. A session signs at most 32 times (one per architecture of each
+nested binary: stupid simulator with Sparkle takes 12, its disk image one); each cdhash is audited
+(`release_signed`, with the kind), refusals too (`release_sign_refused`). The
+secure timestamp is an unsigned attribute the signer gets from Apple's
+timestamp server afterwards, so it needs no key.
+
+### `<session_url>/notary/v2/...`
+
+Forwards to `https://appstoreconnect.apple.com/notary/v2/...` with the
+session's App Store Connect JWT (the same one TestFlight sessions use, from
+the apple-developer-id key):
+
+| Method | Path | Allowed when |
+|---|---|---|
+| POST | `submissions` | the body is exactly `{ submissionName, sha256 }` (no notification webhooks) and the session has made fewer than 4 submissions |
+| GET | `submissions/:id` | `:id` was created in this session |
+| GET | `submissions/:id/logs` | `:id` was created in this session |
+
+The creation response carries temporary S3 credentials for that one upload;
+the file goes straight to Apple's bucket, not through the broker. Created ids
+are recorded on the session (`notary_submission_ids_json`) and audited
+(`release_notary_submitted`). Stapling needs no credentials.
+
+### `GET <session_url>/info`
+
+`{ kind: "developer-id", teamId, certificateId, certificate, bundleIds,
+maxSignatures }`. TestFlight sessions now also return `kind: "testflight"`.
+
+### Policy refs
+
+A policy's ref may end in `*` to match a prefix, so a workflow that releases
+on a tag push can be registered as `refs/tags/v*`. An exact ref wins over a
+pattern, and a longer pattern over a shorter one. This applies to both kinds.
+
+### Approval
+
+The approval page and the notification name the kind ("Developer ID release
+request", "wants to sign with your Developer ID and notarize") and say that
+the broker cannot check which app a Developer ID signature is for.
+
 ## Deploying
 
-Apply migration `0017_release_sessions.sql` to D1 before the Worker code that
+Apply migrations `0017_release_sessions.sql` and `0021_developer_id_release.sql` to D1 before the Worker code that
 uses it reaches production: migrations are applied manually
 (`wrangler d1 migrations apply permissions-broker --remote`), while pushes to
 `main` deploy the code.

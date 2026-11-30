@@ -12,13 +12,26 @@ import { createConnectState } from "./state";
 
 // Connectable providers: every proxy provider plus the form-based IMAP email
 // provider (read-only email access; not an HTTP proxy provider).
-export type ConnectableProvider = ProxyProviderId | "imap" | "apple-release";
+export type ConnectableProvider =
+  | ProxyProviderId
+  | "imap"
+  | "apple-release"
+  | "apple-developer-id";
 
 // Providers linked through a broker-hosted form instead of OAuth.
-const FORM_PROVIDERS = new Set<string>(["imap", "apple-release"]);
+const FORM_PROVIDERS = new Set<string>([
+  "imap",
+  "apple-release",
+  "apple-developer-id",
+]);
 
 export function listConnectableProviders(): ConnectableProvider[] {
-  return [...listProxyProviderIds(), "imap", "apple-release"];
+  return [
+    ...listProxyProviderIds(),
+    "imap",
+    "apple-release",
+    "apple-developer-id",
+  ];
 }
 
 export function isConnectableProvider(id: string): id is ConnectableProvider {

@@ -152,7 +152,10 @@ Notes:
 
 `/v1/release` is for GitHub Actions, not agents: a workflow authenticates with its
 GitHub OIDC token (no API key), and the run gets a session URL that `stupid-app`
-uses through `STUPID_APP_RELEASE_SESSION` to sign and upload a TestFlight build.
+uses through `STUPID_APP_RELEASE_SESSION` to sign and upload a TestFlight build,
+or that `tools/vault-codesign` uses through `VAULT_RELEASE_SESSION` to sign a
+macOS app with Developer ID and notarize it (a `developer-id` policy and the
+`apple-developer-id` account).
 The user registers the workflow and its bundle ids under Accounts → apple-release → Release policies in the app (plus
 the identifiers of any embedded dynamic frameworks, which are signed too) and approves each run. See `docs/APPLE_RELEASE_SESSIONS.md`.
 

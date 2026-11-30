@@ -4,6 +4,7 @@ import { ulid } from "ulid";
 
 import {
   checkSignedAttributes,
+  validateDeveloperIdSigningRequest,
   validateSigningRequest,
 } from "../src/apple/signing";
 import { createGrant, saveLinkedCredential } from "../src/credentials/store";
@@ -21,6 +22,9 @@ import { setJwksForTests, verifyGithubOidcToken } from "../src/release/oidc";
 import {
   activateReleasePolicy,
   createReleasePolicy,
+  DEVELOPER_ID_MAX_SIGNATURES,
+  findActivePolicy,
+  policyRefMatches,
   setReleaseSessionStatus,
 } from "../src/release/store";
 import { releaseRouter } from "../src/web/release";
@@ -109,6 +113,16 @@ function codeDirectory(
     crypto.getRandomValues(hashes.subarray(i, i + 65536));
   }
   return cat(header, ident, team, hashes);
+}
+
+// UTCTime, as rcodesign's CMS builder writes the signing time.
+function utcTime(date: Date): Uint8Array {
+  const p = (n: number) => String(n).padStart(2, "0");
+  const text = `${p(date.getUTCFullYear() % 100)}${p(date.getUTCMonth() + 1)}${p(date.getUTCDate())}${p(date.getUTCHours())}${p(date.getUTCMinutes())}${p(date.getUTCSeconds())}Z`;
+  return der(0x17, new TextEncoder().encode(text));
+}
+function signingTime(date: Date): Uint8Array {
+  return attribute("1.2.840.113549.1.9.5", utcTime(date));
 }
 
 async function signedAttributes(
@@ -510,6 +524,7 @@ test("a release session runs from request to signature without exposing keys", a
     ref: "refs/heads/main",
     bundleIds: [BUNDLE, EXTENSION],
     frameworkIds: [FRAMEWORK],
+    kind: "testflight",
   });
   expect(await activateReleasePolicy({ id: policyId, userId })).toBe(true);
 
@@ -630,6 +645,7 @@ test("a release session runs from request to signature without exposing keys", a
     unknown
   >;
   expect(info).toEqual({
+    kind: "testflight",
     teamId: TEAM,
     distributionCertificateId: "CERT123",
     bundleIds: [BUNDLE, EXTENSION],
@@ -917,4 +933,443 @@ test("the Releases page adds a pending policy and the approval pages render both
   expect(accounts.match(/href="\/app\/releases"/g)?.length).toBe(1);
   const inbox = await (await app.request(`${BASE}/app`, { headers })).text();
   expect(inbox).toContain(`/approve/release/${session_id}`);
+});
+
+// --- Developer ID ---
+
+test("Developer ID signing accepts a current code signature's attributes and nothing else", async () => {
+  const cd = codeDirectory("anything", TEAM);
+  const digest = new Uint8Array(
+    await crypto.subtle.digest("SHA-256", bufferSource(cd))
+  );
+  const cdhash = Buffer.from(digest.subarray(0, 20)).toString("hex");
+
+  // With a current signing time (what rcodesign sends), and without one.
+  const now = await signedAttributes(cd, signingTime(new Date()));
+  expect(validateDeveloperIdSigningRequest({ signedAttributes: now })).toEqual({
+    cdhash,
+  });
+  expect(
+    validateDeveloperIdSigningRequest({
+      signedAttributes: await signedAttributes(cd),
+    })
+  ).toEqual({ cdhash });
+
+  // A stale or future signing time is refused.
+  for (const offset of [-11 * 60_000, 11 * 60_000]) {
+    const stale = await signedAttributes(
+      cd,
+      signingTime(new Date(Date.now() + offset))
+    );
+    expect(() =>
+      validateDeveloperIdSigningRequest({ signedAttributes: stale })
+    ).toThrow("signing time");
+  }
+
+  // Anything beyond the code signature's attributes is refused.
+  const extra = await signedAttributes(
+    cd,
+    attribute("1.2.840.113549.1.9.52", der(0x05, new Uint8Array()))
+  );
+  expect(() =>
+    validateDeveloperIdSigningRequest({ signedAttributes: extra })
+  ).toThrow("unexpected signed attributes");
+
+  // The cdhash attributes must name the message digest.
+  const other = await signedAttributes(codeDirectory("other", TEAM));
+  const swapped = swapAttribute(now, other, "1.2.840.113635.100.9.2");
+  expect(() =>
+    validateDeveloperIdSigningRequest({ signedAttributes: swapped })
+  ).toThrow("cdhashes do not match");
+
+  // Arbitrary bytes (a JWT, a hash) are never signable.
+  for (const bytes of [
+    new TextEncoder().encode("eyJhbGciOiJFUzI1NiJ9.e30"),
+    digest,
+  ]) {
+    expect(() =>
+      validateDeveloperIdSigningRequest({ signedAttributes: bytes })
+    ).toThrow();
+  }
+
+  // TestFlight signing still refuses a signing time.
+  expect(() =>
+    checkSignedAttributes({ signedAttributes: now, digest })
+  ).toThrow("unexpected signed attributes");
+});
+
+// The attributes of a DER SET, each as its full encoding.
+function readSet(set: Uint8Array): Uint8Array[] {
+  const out: Uint8Array[] = [];
+  let offset = set[1] & 0x80 ? 2 + (set[1] & 0x7f) : 2;
+  while (offset < set.length) {
+    const lenByte = set[offset + 1];
+    let length = lenByte;
+    let header = 2;
+    if (lenByte & 0x80) {
+      const count = lenByte & 0x7f;
+      length = 0;
+      for (let i = 0; i < count; i++)
+        length = length * 256 + set[offset + 2 + i];
+      header += count;
+    }
+    out.push(set.subarray(offset, offset + header + length));
+    offset += header + length;
+  }
+  return out;
+}
+
+// `into` with its attribute `oidString` replaced by the one from `from`.
+function swapAttribute(
+  into: Uint8Array,
+  from: Uint8Array,
+  oidString: string
+): Uint8Array {
+  const marker = oid(oidString);
+  const has = (a: Uint8Array) => Buffer.from(a).includes(Buffer.from(marker));
+  const kept = readSet(into).filter((a) => !has(a));
+  const taken = readSet(from).filter(has);
+  return der(0x31, cat(...[...kept, ...taken].sort(compare)));
+}
+
+test("policy refs match exactly or by a trailing * prefix, exact first", async () => {
+  expect(
+    policyRefMatches({ policyRef: "refs/tags/v*", ref: "refs/tags/v1.2.3" })
+  ).toBe(true);
+  expect(
+    policyRefMatches({ policyRef: "refs/tags/v*", ref: "refs/heads/v1" })
+  ).toBe(false);
+  expect(
+    policyRefMatches({ policyRef: "refs/heads/main", ref: "refs/heads/main2" })
+  ).toBe(false);
+
+  const database = await db();
+  for (const table of ["release_sessions", "release_policies"]) {
+    await database.exec(`DELETE FROM ${table};`);
+  }
+  const userId = ulid();
+  await database
+    .query(
+      "INSERT INTO users (id, telegram_user_id, created_at, status) VALUES (?, ?, ?, 'active');"
+    )
+    .run(userId, -Math.floor(Math.random() * 1e9), new Date().toISOString());
+  const add = async (ref: string) => {
+    const id = await createReleasePolicy({
+      userId,
+      repository: REPO,
+      workflowPath: ".github/workflows/release.yml",
+      ref,
+      bundleIds: [BUNDLE],
+      kind: "developer-id",
+    });
+    await activateReleasePolicy({ id, userId });
+    return id;
+  };
+  const broad = await add("refs/tags/*");
+  const narrow = await add("refs/tags/v*");
+  const exact = await add("refs/tags/v2.0.0");
+  const find = (ref: string) =>
+    findActivePolicy({
+      repository: REPO,
+      workflowPath: ".github/workflows/release.yml",
+      ref,
+    });
+  expect((await find("refs/tags/v2.0.0"))?.id).toBe(exact);
+  expect((await find("refs/tags/v1.0.0"))?.id).toBe(narrow);
+  expect((await find("refs/tags/nightly"))?.id).toBe(broad);
+  expect(await find("refs/heads/main")).toBeNull();
+});
+
+test("a Developer ID session signs and notarizes, and stays out of TestFlight endpoints", async () => {
+  const database = await db();
+  for (const table of [
+    "credential_grants",
+    "release_sessions",
+    "release_policies",
+    "linked_accounts",
+    "user_keys",
+    "users",
+  ]) {
+    await database.exec(`DELETE FROM ${table};`);
+  }
+  const userId = ulid();
+  const now = new Date().toISOString();
+  await database
+    .query(
+      "INSERT INTO users (id, telegram_user_id, created_at, status) VALUES (?, ?, ?, 'active');"
+    )
+    .run(userId, -Math.floor(Math.random() * 1e9), now);
+  const userKey = await PB.generateUserKeypair();
+  await database
+    .query(
+      "INSERT INTO user_keys (user_id, public_key, wrapped_private_key, created_at, updated_at) VALUES (?, ?, ?, ?, ?);"
+    )
+    .run(userId, userKey.publicKeyRaw, new Uint8Array([0]), now, now);
+
+  const ascKeys = (await crypto.subtle.generateKey(
+    { name: "ECDSA", namedCurve: "P-256" },
+    true,
+    ["sign", "verify"]
+  )) as CryptoKeyPair;
+  const devIdKeys = (await crypto.subtle.generateKey(
+    {
+      name: "RSASSA-PKCS1-v1_5",
+      modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: "SHA-256",
+    },
+    true,
+    ["sign", "verify"]
+  )) as CryptoKeyPair;
+  const certificate = b64(new TextEncoder().encode("certificate DER"));
+  const { linkedAccountId } = await saveLinkedCredential({
+    userId,
+    provider: "apple-developer-id",
+    providerUserId: `${TEAM}:KEYID12345`,
+    scopes: "developer_id_release",
+    plaintext: JSON.stringify({
+      teamId: TEAM,
+      ascKeyId: "KEYID12345",
+      ascIssuerId: crypto.randomUUID(),
+      ascKeyPem: await pkcs8Pem(ascKeys.privateKey),
+      developerIdKeyPem: await pkcs8Pem(devIdKeys.privateKey),
+      developerIdCertificateId: "DEVID123",
+      developerIdCertificate: certificate,
+    }),
+  });
+
+  const releaseWorkflow = ".github/workflows/release.yml";
+  const policyId = await createReleasePolicy({
+    userId,
+    repository: REPO,
+    workflowPath: releaseWorkflow,
+    ref: "refs/tags/v*",
+    bundleIds: [BUNDLE],
+    kind: "developer-id",
+  });
+  expect(await activateReleasePolicy({ id: policyId, userId })).toBe(true);
+
+  const app = new Hono();
+  app.route("/v1/release", releaseRouter);
+  const call = (path: string, init: RequestInit = {}) =>
+    app.request(`${BASE}${path}`, init);
+  const tag = "refs/tags/v1.2.3";
+  const token = await oidcToken({
+    workflow_ref: `${REPO}/${releaseWorkflow}@${tag}`,
+    ref: tag,
+    event_name: "push",
+  });
+  const auth = {
+    Authorization: `Bearer ${token}`,
+    "Content-Type": "application/json",
+  };
+
+  const created = await call("/v1/release/sessions", {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({
+      bundle_ids: [BUNDLE],
+      version: "1.2.3",
+      build_number: "190",
+    }),
+  });
+  expect(created.status).toBe(200);
+  const { session_id: sessionId, kind } = (await created.json()) as {
+    session_id: string;
+    kind: string;
+  };
+  expect(kind).toBe("developer-id");
+
+  const account = (await database
+    .query("SELECT credential_epk FROM linked_accounts WHERE id = ?;")
+    .get(linkedAccountId)) as { credential_epk: Uint8Array };
+  const dek = await PB.deriveDek(
+    userKey.privateKey,
+    new Uint8Array(account.credential_epk),
+    linkedAccountId
+  );
+  const expiresAt = new Date(Date.now() + 45 * 60_000).toISOString();
+  await createGrant({
+    userId,
+    linkedAccountId,
+    targetKind: "release",
+    targetId: sessionId,
+    dek,
+    expiresAt,
+  });
+  await setReleaseSessionStatus({
+    id: sessionId,
+    from: ["PENDING_APPROVAL"],
+    status: "APPROVED",
+    expiresAt,
+  });
+  const approved = (await (
+    await call(`/v1/release/sessions/${sessionId}`, { headers: auth })
+  ).json()) as { session_url: string };
+  const sessionPath = new URL(approved.session_url).pathname;
+
+  const info = (await (await call(`${sessionPath}/info`)).json()) as Record<
+    string,
+    unknown
+  >;
+  expect(info).toEqual({
+    kind: "developer-id",
+    teamId: TEAM,
+    certificateId: "DEVID123",
+    certificate,
+    bundleIds: [BUNDLE],
+    maxSignatures: DEVELOPER_ID_MAX_SIGNATURES,
+  });
+
+  // TestFlight endpoints are closed to it.
+  const cd = codeDirectory(BUNDLE, TEAM);
+  const iosSign = await call(`${sessionPath}/sign`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      codeDirectory: b64(cd),
+      signedAttributes: b64(await signedAttributes(cd)),
+    }),
+  });
+  expect(iosSign.status).toBe(403);
+  expect(((await iosSign.json()) as { error: string }).error).toBe(
+    "wrong_session_kind"
+  );
+  expect((await call(`${sessionPath}/asc/v1/apps`)).status).toBe(403);
+
+  // Developer ID signatures verify with the Developer ID key.
+  const attrs = await signedAttributes(cd, signingTime(new Date()));
+  const devSign = (a: Uint8Array) =>
+    call(`${sessionPath}/developer-id/sign`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ signedAttributes: b64(a) }),
+    });
+  const signed = await devSign(attrs);
+  expect(signed.status).toBe(200);
+  const { signature } = (await signed.json()) as { signature: string };
+  expect(
+    await crypto.subtle.verify(
+      "RSASSA-PKCS1-v1_5",
+      devIdKeys.publicKey,
+      Buffer.from(signature, "base64"),
+      bufferSource(attrs)
+    )
+  ).toBe(true);
+  expect(
+    (await devSign(new TextEncoder().encode("not a code signature"))).status
+  ).toBe(403);
+  expect(
+    (
+      await devSign(
+        await signedAttributes(
+          cd,
+          signingTime(new Date(Date.now() - 3_600_000))
+        )
+      )
+    ).status
+  ).toBe(403);
+
+  // The cap: once used up, nothing more is signed.
+  await database
+    .query("UPDATE release_sessions SET signature_count = ? WHERE id = ?;")
+    .run(DEVELOPER_ID_MAX_SIGNATURES, sessionId);
+  const capped = await devSign(attrs);
+  expect(capped.status).toBe(403);
+  expect(((await capped.json()) as { message: string }).message).toContain(
+    "used its"
+  );
+
+  // Notary: creation with the broker's JWT, then only this session's submission.
+  const submissionId = "2efe2717-52ef-43a5-96dc-0797e4ca1041";
+  const upstream: Array<{ url: string; method: string; auth: string | null }> =
+    [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (
+    input: string | URL | Request,
+    init?: RequestInit
+  ) => {
+    upstream.push({
+      url: String(input),
+      method: init?.method ?? "GET",
+      auth: new Headers(init?.headers).get("authorization"),
+    });
+    return new Response(
+      JSON.stringify({
+        data: {
+          id: submissionId,
+          type: "newSubmissions",
+          attributes: { awsAccessKeyId: "AKIA", bucket: "notary-submissions" },
+        },
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } }
+    );
+  }) as typeof fetch;
+  try {
+    const submit = (body: unknown) =>
+      call(`${sessionPath}/notary/v2/submissions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    expect(
+      (
+        await submit({
+          submissionName: "app.dmg",
+          sha256: "a".repeat(64),
+          notifications: [{ channel: "webhook", target: "https://evil" }],
+        })
+      ).status
+    ).toBe(403);
+    expect(
+      (await call(`${sessionPath}/notary/v2/submissions/${submissionId}`))
+        .status
+    ).toBe(403);
+    expect(upstream).toHaveLength(0);
+
+    const submitted = await submit({
+      submissionName: "app.dmg",
+      sha256: "a".repeat(64),
+    });
+    expect(submitted.status).toBe(200);
+    expect(upstream[0].url).toBe(
+      "https://appstoreconnect.apple.com/notary/v2/submissions"
+    );
+    const [h, p, s] = (upstream[0].auth as string)
+      .replace("Bearer ", "")
+      .split(".");
+    expect(
+      await crypto.subtle.verify(
+        { name: "ECDSA", hash: "SHA-256" },
+        ascKeys.publicKey,
+        Buffer.from(s, "base64url"),
+        new TextEncoder().encode(`${h}.${p}`)
+      )
+    ).toBe(true);
+
+    expect(
+      (await call(`${sessionPath}/notary/v2/submissions/${submissionId}`))
+        .status
+    ).toBe(200);
+    expect(
+      (await call(`${sessionPath}/notary/v2/submissions/${submissionId}/logs`))
+        .status
+    ).toBe(200);
+    expect(
+      (
+        await call(
+          `${sessionPath}/notary/v2/submissions/11111111-2222-3333-4444-555555555555`
+        )
+      ).status
+    ).toBe(403);
+    expect((await call(`${sessionPath}/notary/v2/submissions`)).status).toBe(
+      403
+    );
+    expect(upstream.map((u) => u.method)).toEqual(["POST", "GET", "GET"]);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+
+  expect((await call(sessionPath, { method: "DELETE" })).status).toBe(200);
+  expect((await call(`${sessionPath}/info`)).status).toBe(410);
 });

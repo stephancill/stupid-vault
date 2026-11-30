@@ -18,6 +18,7 @@ const HASH_TYPE_SHA256 = 2;
 const OID_DATA = "1.2.840.113549.1.7.1";
 const OID_CONTENT_TYPE = "1.2.840.113549.1.9.3";
 const OID_MESSAGE_DIGEST = "1.2.840.113549.1.9.4";
+const OID_SIGNING_TIME = "1.2.840.113549.1.9.5";
 const OID_SHA256 = "2.16.840.1.101.3.4.2.1";
 const OID_APPLE_CDHASH_PLIST = "1.2.840.113635.100.9.1";
 const OID_APPLE_CDHASHES = "1.2.840.113635.100.9.2";
@@ -73,10 +74,16 @@ function equal(a: Uint8Array, b: Uint8Array): boolean {
 // The attribute SET must hold exactly content type (id-data), message digest,
 // the cdhash plist and the cdhashes attribute, all naming `digest`, in DER
 // order. No signing time, timestamp or anything else.
+//
+// For Developer ID (`signingTime` set) a signing time within `skewMs` of
+// `nowMs` is also allowed, and without `digest` the message digest itself is
+// the CodeDirectory hash the other attributes must agree with: the signer
+// (rcodesign) does not send the CodeDirectory. Returns the digest.
 export function checkSignedAttributes(params: {
   signedAttributes: Uint8Array;
-  digest: Uint8Array;
-}): void {
+  digest?: Uint8Array;
+  signingTime?: { nowMs: number; skewMs: number };
+}): Uint8Array {
   let set: ReturnType<typeof parseDer>;
   try {
     set = parseDer(params.signedAttributes);
@@ -89,21 +96,26 @@ export function checkSignedAttributes(params: {
 
   const seen = new Map<string, Uint8Array>();
   let previous: Uint8Array | null = null;
-  for (const attribute of derChildren(set)) {
-    if (previous && compareBytes(previous, attribute.encoded) >= 0) {
-      throw new SigningRequestError("attributes are not in DER order");
+  try {
+    for (const attribute of derChildren(set)) {
+      if (previous && compareBytes(previous, attribute.encoded) >= 0) {
+        throw new SigningRequestError("attributes are not in DER order");
+      }
+      previous = attribute.encoded;
+      const fields = derChildren(attribute);
+      if (fields.length !== 2 || fields[1].tag !== 0x31) {
+        throw new SigningRequestError("malformed attribute");
+      }
+      const values = derChildren(fields[1]);
+      if (values.length !== 1)
+        throw new SigningRequestError("multi-valued attribute");
+      const oid = oidString(fields[0]);
+      if (seen.has(oid)) throw new SigningRequestError("duplicate attribute");
+      seen.set(oid, values[0].encoded);
     }
-    previous = attribute.encoded;
-    const fields = derChildren(attribute);
-    if (fields.length !== 2 || fields[1].tag !== 0x31) {
-      throw new SigningRequestError("malformed attribute");
-    }
-    const values = derChildren(fields[1]);
-    if (values.length !== 1)
-      throw new SigningRequestError("multi-valued attribute");
-    const oid = oidString(fields[0]);
-    if (seen.has(oid)) throw new SigningRequestError("duplicate attribute");
-    seen.set(oid, values[0].encoded);
+  } catch (err) {
+    if (err instanceof DerError) throw new SigningRequestError(err.message);
+    throw err;
   }
 
   const expected = new Set([
@@ -112,9 +124,11 @@ export function checkSignedAttributes(params: {
     OID_APPLE_CDHASH_PLIST,
     OID_APPLE_CDHASHES,
   ]);
+  const optional = new Set(params.signingTime ? [OID_SIGNING_TIME] : []);
+  const keys = [...seen.keys()];
   if (
-    seen.size !== expected.size ||
-    [...seen.keys()].some((k) => !expected.has(k))
+    keys.some((k) => !expected.has(k) && !optional.has(k)) ||
+    [...expected].some((k) => !seen.has(k))
   ) {
     throw new SigningRequestError("unexpected signed attributes");
   }
@@ -125,13 +139,23 @@ export function checkSignedAttributes(params: {
   }
 
   const messageDigest = parseDer(seen.get(OID_MESSAGE_DIGEST) as Uint8Array);
-  if (
-    messageDigest.tag !== 0x04 ||
-    !equal(messageDigest.content, params.digest)
-  ) {
+  if (messageDigest.tag !== 0x04 || messageDigest.content.length !== 32) {
+    throw new SigningRequestError("message digest is not a SHA-256 digest");
+  }
+  const digest = params.digest ?? messageDigest.content;
+  if (!equal(messageDigest.content, digest)) {
     throw new SigningRequestError(
       "message digest does not match the CodeDirectory"
     );
+  }
+
+  if (params.signingTime && seen.has(OID_SIGNING_TIME)) {
+    const time = parseSigningTime(
+      parseDer(seen.get(OID_SIGNING_TIME) as Uint8Array)
+    );
+    if (Math.abs(time - params.signingTime.nowMs) > params.signingTime.skewMs) {
+      throw new SigningRequestError("signing time is not current");
+    }
   }
 
   const cdhashes = parseDer(seen.get(OID_APPLE_CDHASHES) as Uint8Array);
@@ -140,7 +164,7 @@ export function checkSignedAttributes(params: {
     pair.length !== 2 ||
     oidString(pair[0]) !== OID_SHA256 ||
     pair[1].tag !== 0x04 ||
-    !equal(pair[1].content, params.digest)
+    !equal(pair[1].content, digest)
   ) {
     throw new SigningRequestError("cdhashes do not match the CodeDirectory");
   }
@@ -152,17 +176,45 @@ export function checkSignedAttributes(params: {
   const data = [...plist.matchAll(/<data>([\s\S]*?)<\/data>/g)].map((m) =>
     m[1].replace(/\s+/g, "")
   );
-  const keys = [...plist.matchAll(/<key>([\s\S]*?)<\/key>/g)].map((m) => m[1]);
+  const plistKeys = [...plist.matchAll(/<key>([\s\S]*?)<\/key>/g)].map(
+    (m) => m[1]
+  );
   if (
     data.length !== 1 ||
-    data[0] !== bytesToBase64(params.digest.subarray(0, 20)) ||
-    keys.length !== 1 ||
-    keys[0] !== "cdhashes"
+    data[0] !== bytesToBase64(digest.subarray(0, 20)) ||
+    plistKeys.length !== 1 ||
+    plistKeys[0] !== "cdhashes"
   ) {
     throw new SigningRequestError(
       "cdhash plist does not match the CodeDirectory"
     );
   }
+  return digest;
+}
+
+// UTCTime (YYMMDDHHMMSSZ) or GeneralizedTime (YYYYMMDDHHMMSSZ), UTC only.
+function parseSigningTime(node: ReturnType<typeof parseDer>): number {
+  const text = new TextDecoder().decode(node.content);
+  const match =
+    node.tag === 0x17
+      ? /^(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})Z$/.exec(text)
+      : node.tag === 0x18
+        ? /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})Z$/.exec(text)
+        : null;
+  if (!match) throw new SigningRequestError("malformed signing time");
+  const [, y, mo, d, h, mi, sec] = match;
+  const year =
+    node.tag === 0x17
+      ? 2000 + Number(y) - (Number(y) >= 50 ? 100 : 0)
+      : Number(y);
+  return Date.UTC(
+    year,
+    Number(mo) - 1,
+    Number(d),
+    Number(h),
+    Number(mi),
+    Number(sec)
+  );
 }
 
 function compareBytes(a: Uint8Array, b: Uint8Array): number {
@@ -206,6 +258,24 @@ export async function validateSigningRequest(params: {
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
   return { bundleId: info.identifier, cdhash };
+}
+
+// Developer ID: the request is only the signed attributes rcodesign built, so
+// the broker checks their shape and that they are current, and returns the
+// cdhash for the audit log. It cannot tie them to a bundle id.
+export function validateDeveloperIdSigningRequest(params: {
+  signedAttributes: Uint8Array;
+  nowMs?: number;
+}): { cdhash: string } {
+  const digest = checkSignedAttributes({
+    signedAttributes: params.signedAttributes,
+    signingTime: { nowMs: params.nowMs ?? Date.now(), skewMs: 10 * 60_000 },
+  });
+  return {
+    cdhash: [...digest.subarray(0, 20)]
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join(""),
+  };
 }
 
 export async function importDistributionKey(pem: string): Promise<CryptoKey> {

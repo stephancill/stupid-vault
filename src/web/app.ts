@@ -796,7 +796,8 @@ appRouter.post("/device/:action", requireSessionPage, async (c) => {
 
 const RELEASE_REPOSITORY = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const RELEASE_WORKFLOW = /^\.github\/workflows\/[A-Za-z0-9_.-]+\.ya?ml$/;
-const RELEASE_REF = /^refs\/(heads|tags)\/[A-Za-z0-9_./-]+$/;
+// A full ref, or a prefix ending in `*` (refs/tags/v* for tag-push releases).
+const RELEASE_REF = /^refs\/(heads|tags)\/(?:[A-Za-z0-9_./-]+\*?|\*)$/;
 const RELEASE_BUNDLE = /^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$/;
 
 async function renderReleasesPage(
@@ -815,8 +816,9 @@ async function renderReleasesPage(
       const action = pending
         ? `<a href="${approvalPath({ kind: "release_policy", id: p.id })}">Confirm with passkey</a>`
         : "";
+      const kind = p.kind === "developer-id" ? "Developer ID" : "TestFlight";
       return `<li><b>${escapeHtml(p.repository)}</b> · ${escapeHtml(p.workflow_path)} · ${escapeHtml(p.ref)}
-        <div class="note">${escapeHtml(bundles)}${pending ? " · waiting for confirmation" : ""}</div>
+        <div class="note">${kind} · ${escapeHtml(bundles)}${pending ? " · waiting for confirmation" : ""}</div>
         ${frameworks ? `<div class="note">Frameworks: ${escapeHtml(frameworks)}</div>` : ""}
         <div>${action}
           <form class="inline" method="post" action="/app/releases/${escapeHtml(p.id)}/remove" data-confirm="Remove this policy? The workflow can no longer ask for releases.">
@@ -828,12 +830,16 @@ async function renderReleasesPage(
 
   const body = `
     <h1>Releases</h1>
-    <p class="note">A GitHub Actions workflow listed here can ask to sign and upload TestFlight builds of its bundles. It authenticates with GitHub's OIDC token, and each release still needs your approval. Link an apple-release account under Accounts first.</p>
+    <p class="note">A GitHub Actions workflow listed here can ask to release its bundles: TestFlight (sign and upload iOS builds, needs the apple-release account) or Developer ID (sign and notarize macOS apps, needs the apple-developer-id account). It authenticates with GitHub's OIDC token, and each release still needs your approval.</p>
     ${error ? `<p class="error">${escapeHtml(error)}</p>` : ""}
     <form method="post" action="/app/releases">
       <label>Repository <input type="text" name="repository" placeholder="owner/repo" required /></label>
       <label>Workflow file <input type="text" name="workflow_path" placeholder=".github/workflows/testflight.yml" required /></label>
-      <label>Branch <input type="text" name="ref" value="refs/heads/main" required /></label>
+      <label>Kind <select name="kind">
+        <option value="testflight">TestFlight (iOS)</option>
+        <option value="developer-id">Developer ID (macOS)</option>
+      </select></label>
+      <label>Ref (a branch or tag; end with * for a prefix, e.g. refs/tags/v*) <input type="text" name="ref" value="refs/heads/main" required /></label>
       <label>Bundle IDs (app and extensions, one per line) <textarea name="bundle_ids" rows="3" required></textarea></label>
       <label>Embedded frameworks (optional: the CFBundleIdentifier of each framework in the app's Frameworks folder, one per line) <textarea name="framework_ids" rows="3"></textarea></label>
       <button type="submit">Add policy</button>
@@ -867,6 +873,8 @@ appRouter.post("/releases", requireSessionPage, async (c) => {
   const repository = text("repository");
   const workflowPath = text("workflow_path");
   const ref = text("ref");
+  // Absent on forms from before Developer ID existed.
+  const kind = text("kind") || "testflight";
   const ids = (name: string) => [
     ...new Set(
       text(name)
@@ -889,8 +897,11 @@ appRouter.post("/releases", requireSessionPage, async (c) => {
   if (!RELEASE_REF.test(ref)) {
     return renderReleasesPage(
       c,
-      "Branch must be a full ref, e.g. refs/heads/main."
+      "Ref must be a full ref, e.g. refs/heads/main, or a prefix ending in *, e.g. refs/tags/v*."
     );
+  }
+  if (kind !== "testflight" && kind !== "developer-id") {
+    return renderReleasesPage(c, "Choose TestFlight or Developer ID.");
   }
   if (
     bundleIds.length === 0 ||
@@ -919,6 +930,7 @@ appRouter.post("/releases", requireSessionPage, async (c) => {
     ref,
     bundleIds,
     frameworkIds,
+    kind,
   });
   return c.redirect(approvalPath({ kind: "release_policy", id }), 303);
 });
@@ -966,7 +978,7 @@ appRouter.get("/accounts", requireSessionPage, async (c) => {
         : `<div class="note">${r ? escapeHtml(r.status) : "Not connected"}</div>`;
       // Release policies only mean something with Apple release signing linked.
       const releases =
-        active && p === "apple-release"
+        active && (p === "apple-release" || p === "apple-developer-id")
           ? ` · <a href="/app/releases">Release policies</a>`
           : "";
       const actions = active

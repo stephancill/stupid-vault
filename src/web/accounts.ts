@@ -22,6 +22,7 @@ import {
   serializeCloudflareOAuthCredential,
 } from "../providers/cloudflare/proxy";
 import { discoverImapSettings } from "../providers/imap/discovery";
+import { registerAppleDeveloperIdConnect } from "./appleDeveloperIdConnect";
 import { registerAppleReleaseConnect } from "./appleReleaseConnect";
 import { escapeHtml, sendPage } from "./pages";
 
@@ -42,6 +43,7 @@ const NOT_ENROLLED_MESSAGE =
 
 export const accountRouter = new Hono();
 registerAppleReleaseConnect(accountRouter);
+registerAppleDeveloperIdConnect(accountRouter);
 
 // Connect pages use the PWA shell (theme incl. dark mode, nonce CSP). They
 // open outside the app's navigation (OAuth sheet or form), so no nav bar.

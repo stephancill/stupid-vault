@@ -8,8 +8,14 @@ import {
   parseAppleReleaseCredential,
 } from "../apple/credential";
 import {
+  type AppleDeveloperIdCredential,
+  NOTARY_API_ORIGIN,
+  parseAppleDeveloperIdCredential,
+} from "../apple/developerIdCredential";
+import {
   SigningRequestError,
   signAttributes,
+  validateDeveloperIdSigningRequest,
   validateSigningRequest,
 } from "../apple/signing";
 import { auditEvent } from "../audit/audit";
@@ -38,11 +44,17 @@ import {
 import {
   cachedAscJwt,
   createReleaseSession,
+  DEVELOPER_ID_MAX_SIGNATURES,
   findActivePolicy,
   getReleaseSession,
+  notarySubmissionAllowed,
   RELEASE_APPROVAL_TTL_MS,
+  type ReleaseKind,
   type ReleaseSessionRow,
+  recordDeveloperIdSignature,
+  recordNotarySubmission,
   recordSignedBundle,
+  releaseKind,
   saveLearnedScope,
   sessionScope,
   setReleaseSessionStatus,
@@ -52,6 +64,21 @@ import {
 } from "../release/store";
 
 export const APPLE_RELEASE_PROVIDER = "apple-release";
+export const APPLE_DEVELOPER_ID_PROVIDER = "apple-developer-id";
+
+// The linked credential each kind of release signs with.
+export function releaseProvider(kind: ReleaseKind): string {
+  return kind === "developer-id"
+    ? APPLE_DEVELOPER_ID_PROVIDER
+    : APPLE_RELEASE_PROVIDER;
+}
+
+// What the approval page and the notification say a kind of release does.
+export function releaseKindSummary(kind: ReleaseKind): string {
+  return kind === "developer-id"
+    ? "sign with your Developer ID and notarize"
+    : "sign and upload to TestFlight";
+}
 
 const MAX_ASC_REQUEST_BYTES = 64 * 1024;
 const MAX_ASC_RESPONSE_BYTES = 8 * 1024 * 1024;
@@ -68,6 +95,20 @@ const CreateSchema = z.object({
   version: z.string().min(1).max(32),
   build_number: z.string().min(1).max(32),
 });
+
+const DeveloperIdSignSchema = z.object({
+  signedAttributes: z.string().min(1).max(MAX_SIGNED_ATTRIBUTES_BASE64),
+});
+
+// Apple's notary API: a submission names the file and its SHA-256, nothing
+// else (no notification webhooks).
+const NotarySubmissionSchema = z
+  .object({
+    submissionName: z.string().min(1).max(255),
+    sha256: z.string().regex(/^[0-9a-f]{64}$/),
+  })
+  .strict();
+const NOTARY_SUBMISSION_ID = /^[0-9a-f-]{36}$/;
 
 const SignSchema = z.object({
   codeDirectory: z.string().min(1).max(MAX_CODE_DIRECTORY_BASE64),
@@ -165,15 +206,17 @@ releaseRouter.post("/sessions", async (c) => {
     );
   }
 
+  const kind = releaseKind(policy.kind);
+  const provider = releaseProvider(kind);
   const account = await getActiveLinkedAccount({
     userId: policy.user_id,
-    provider: APPLE_RELEASE_PROVIDER,
+    provider,
   });
   if (!account) {
     return c.json(
       {
         error: "no_linked_apple_release",
-        message: "Link an Apple release credential in the app first.",
+        message: `Link an ${provider} credential in the app first.`,
       },
       409
     );
@@ -191,6 +234,7 @@ releaseRouter.post("/sessions", async (c) => {
     actor: claims.actor,
     bundleIds,
     frameworkIds: JSON.parse(policy.framework_ids_json) as string[],
+    kind,
     version: parsed.data.version,
     buildNumber: parsed.data.build_number,
   });
@@ -202,6 +246,7 @@ releaseRouter.post("/sessions", async (c) => {
     eventType: "release_session_created",
     event: {
       session_id: created.sessionId,
+      kind,
       sha: claims.sha,
       bundle_ids: bundleIds,
       version: parsed.data.version,
@@ -213,7 +258,7 @@ releaseRouter.post("/sessions", async (c) => {
     userId: policy.user_id,
     notification: {
       title: `Release ${bundleIds[0]} ${parsed.data.version} (${parsed.data.build_number})`,
-      body: `${claims.repository} @ ${claims.sha.slice(0, 7)} by ${claims.actor} wants to sign and upload to TestFlight.`,
+      body: `${claims.repository} @ ${claims.sha.slice(0, 7)} by ${claims.actor} wants to ${releaseKindSummary(kind)}.`,
       url: approvalPath({ kind: "release", id: created.sessionId }),
       tag: `release:${created.sessionId}`,
     },
@@ -223,6 +268,7 @@ releaseRouter.post("/sessions", async (c) => {
 
   return c.json({
     session_id: created.sessionId,
+    kind,
     status: "PENDING_APPROVAL",
     approval_expires_at: created.approvalExpiresAt,
   });
@@ -305,13 +351,14 @@ async function loadBySecret(
   return { ok: true, value: { session } };
 }
 
-async function unlockAppleCredential(
+type SessionCredential =
+  | { kind: "testflight"; credential: AppleReleaseCredential }
+  | { kind: "developer-id"; credential: AppleDeveloperIdCredential };
+
+async function unlockSessionCredential(
   c: Context,
   session: ReleaseSessionRow
-): Promise<
-  | { ok: true; credential: AppleReleaseCredential }
-  | { ok: false; res: Response }
-> {
+): Promise<({ ok: true } & SessionCredential) | { ok: false; res: Response }> {
   try {
     const unlocked = await unlockCredential({
       grantId: await findGrantId({
@@ -320,14 +367,17 @@ async function unlockAppleCredential(
       }),
       userId: session.user_id,
     });
-    const credential = parseAppleReleaseCredential(unlocked.plaintext);
-    if (!credential) {
-      return {
-        ok: false,
-        res: c.json({ error: "invalid_apple_release_credential" }, 500),
-      };
+    if (releaseKind(session.kind) === "developer-id") {
+      const credential = parseAppleDeveloperIdCredential(unlocked.plaintext);
+      if (credential) return { ok: true, kind: "developer-id", credential };
+    } else {
+      const credential = parseAppleReleaseCredential(unlocked.plaintext);
+      if (credential) return { ok: true, kind: "testflight", credential };
     }
-    return { ok: true, credential };
+    return {
+      ok: false,
+      res: c.json({ error: "invalid_apple_release_credential" }, 500),
+    };
   } catch (err) {
     if (err instanceof CredentialError) {
       return {
@@ -346,35 +396,123 @@ async function unlockAppleCredential(
   }
 }
 
-// Team and certificate from the credential's display metadata (no decrypt).
-async function accountMetadata(session: ReleaseSessionRow): Promise<{
-  teamId: string;
-  distributionCertificateId: string;
-} | null> {
+async function unlockAppleCredential(
+  c: Context,
+  session: ReleaseSessionRow
+): Promise<
+  | { ok: true; credential: AppleReleaseCredential }
+  | { ok: false; res: Response }
+> {
+  const unlocked = await unlockSessionCredential(c, session);
+  if (!unlocked.ok) return unlocked;
+  if (unlocked.kind !== "testflight") {
+    return {
+      ok: false,
+      res: c.json({ error: "invalid_apple_release_credential" }, 500),
+    };
+  }
+  return { ok: true, credential: unlocked.credential };
+}
+
+async function unlockDeveloperIdCredential(
+  c: Context,
+  session: ReleaseSessionRow
+): Promise<
+  | { ok: true; credential: AppleDeveloperIdCredential }
+  | { ok: false; res: Response }
+> {
+  const unlocked = await unlockSessionCredential(c, session);
+  if (!unlocked.ok) return unlocked;
+  if (unlocked.kind !== "developer-id") {
+    return {
+      ok: false,
+      res: c.json({ error: "invalid_apple_release_credential" }, 500),
+    };
+  }
+  return { ok: true, credential: unlocked.credential };
+}
+
+// A session only reaches the endpoints of its own kind.
+function requireKind(
+  c: Context,
+  session: ReleaseSessionRow,
+  kind: ReleaseKind
+): Response | null {
+  if (session.kind === kind) return null;
+  return c.json(
+    {
+      error: "wrong_session_kind",
+      message: `This is a ${session.kind} session; the endpoint is for ${kind} sessions.`,
+    },
+    403
+  );
+}
+
+async function linkedMetadata(params: {
+  userId: string;
+  provider: string;
+}): Promise<Record<string, unknown> | null> {
   const database = await db();
   const row = (await database
     .query(
       "SELECT metadata_json FROM linked_accounts WHERE user_id = ? AND provider = ? AND status = 'active' LIMIT 1;"
     )
-    .get(session.user_id, APPLE_RELEASE_PROVIDER)) as {
+    .get(params.userId, params.provider)) as {
     metadata_json: string | null;
   } | null;
   try {
-    const m = JSON.parse(row?.metadata_json ?? "null") as {
-      apple_release?: Record<string, unknown>;
-    } | null;
-    const a = m?.apple_release;
-    if (
-      typeof a?.teamId === "string" &&
-      typeof a.distributionCertificateId === "string"
-    ) {
-      return {
-        teamId: a.teamId,
-        distributionCertificateId: a.distributionCertificateId,
-      };
-    }
+    const m = JSON.parse(row?.metadata_json ?? "null") as Record<
+      string,
+      unknown
+    > | null;
+    return m && typeof m === "object" ? m : null;
   } catch {
-    // fall through
+    return null;
+  }
+}
+
+// Team and certificate from the credential's display metadata (no decrypt).
+async function accountMetadata(session: ReleaseSessionRow): Promise<{
+  teamId: string;
+  distributionCertificateId: string;
+} | null> {
+  const m = await linkedMetadata({
+    userId: session.user_id,
+    provider: APPLE_RELEASE_PROVIDER,
+  });
+  const a = m?.apple_release as Record<string, unknown> | undefined;
+  if (
+    typeof a?.teamId === "string" &&
+    typeof a.distributionCertificateId === "string"
+  ) {
+    return {
+      teamId: a.teamId,
+      distributionCertificateId: a.distributionCertificateId,
+    };
+  }
+  return null;
+}
+
+async function developerIdMetadata(session: ReleaseSessionRow): Promise<{
+  teamId: string;
+  certificateId: string;
+  certificate: string;
+} | null> {
+  const m = await linkedMetadata({
+    userId: session.user_id,
+    provider: APPLE_DEVELOPER_ID_PROVIDER,
+  });
+  const a = m?.apple_developer_id as Record<string, unknown> | undefined;
+  if (
+    typeof a?.teamId === "string" &&
+    typeof a.developerIdCertificateId === "string" &&
+    typeof a.developerIdCertificate === "string"
+  ) {
+    return {
+      teamId: a.teamId,
+      certificateId: a.developerIdCertificateId,
+      certificate: a.developerIdCertificate,
+    };
   }
   return null;
 }
@@ -383,12 +521,26 @@ releaseRouter.get("/session/:id/:secret/info", async (c) => {
   const loaded = await loadBySecret(c);
   if (!loaded.ok) return loaded.res;
   const { session } = loaded.value;
+  const bundleIds = JSON.parse(session.bundle_ids_json);
+  if (session.kind === "developer-id") {
+    const meta = await developerIdMetadata(session);
+    if (!meta) return c.json({ error: "no_linked_apple_release" }, 409);
+    return c.json({
+      kind: session.kind,
+      teamId: meta.teamId,
+      certificateId: meta.certificateId,
+      certificate: meta.certificate,
+      bundleIds,
+      maxSignatures: DEVELOPER_ID_MAX_SIGNATURES,
+    });
+  }
   const meta = await accountMetadata(session);
   if (!meta) return c.json({ error: "no_linked_apple_release" }, 409);
   return c.json({
+    kind: session.kind,
     teamId: meta.teamId,
     distributionCertificateId: meta.distributionCertificateId,
-    bundleIds: JSON.parse(session.bundle_ids_json),
+    bundleIds,
   });
 });
 
@@ -403,7 +555,7 @@ async function ascJwt(
   ) {
     return { ok: true, token: await decryptUtf8(cached.ciphertext) };
   }
-  const unlocked = await unlockAppleCredential(c, session);
+  const unlocked = await unlockSessionCredential(c, session);
   if (!unlocked.ok) return unlocked;
   const jwt = await createAscJwt({ credential: unlocked.credential });
   await storeAscJwt({
@@ -418,6 +570,8 @@ releaseRouter.all("/session/:id/:secret/asc/v1/*", async (c) => {
   const loaded = await loadBySecret(c);
   if (!loaded.ok) return loaded.res;
   const { session } = loaded.value;
+  const wrongKind = requireKind(c, session, "testflight");
+  if (wrongKind) return wrongKind;
   const meta = await accountMetadata(session);
   if (!meta) return c.json({ error: "no_linked_apple_release" }, 409);
 
@@ -518,6 +672,8 @@ releaseRouter.post("/session/:id/:secret/sign", async (c) => {
   const loaded = await loadBySecret(c);
   if (!loaded.ok) return loaded.res;
   const { session } = loaded.value;
+  const wrongKind = requireKind(c, session, "testflight");
+  if (wrongKind) return wrongKind;
   const meta = await accountMetadata(session);
   if (!meta) return c.json({ error: "no_linked_apple_release" }, 409);
 
@@ -587,6 +743,180 @@ releaseRouter.post("/session/:id/:secret/sign", async (c) => {
     event: { bundle_id: validated.bundleId, cdhash: validated.cdhash },
   });
   return c.json({ signature: toBase64(signature) });
+});
+
+// Developer ID: signs the CMS signed attributes rcodesign built for one
+// CodeDirectory. The broker cannot see the CodeDirectory, so it checks the
+// attributes' shape and time, caps the signatures per session and audits each
+// cdhash (docs/APPLE_RELEASE_SESSIONS.md § Developer ID).
+releaseRouter.post("/session/:id/:secret/developer-id/sign", async (c) => {
+  const loaded = await loadBySecret(c);
+  if (!loaded.ok) return loaded.res;
+  const { session } = loaded.value;
+  const wrongKind = requireKind(c, session, "developer-id");
+  if (wrongKind) return wrongKind;
+
+  const parsed = DeveloperIdSignSchema.safeParse(
+    await c.req.json().catch(() => null)
+  );
+  const signedAttributes = parsed.success
+    ? fromBase64(parsed.data.signedAttributes)
+    : null;
+  if (!signedAttributes) return c.json({ error: "invalid_request" }, 400);
+
+  let validated: { cdhash: string };
+  try {
+    validated = validateDeveloperIdSigningRequest({ signedAttributes });
+  } catch (err) {
+    if (err instanceof SigningRequestError) {
+      await auditEvent({
+        userId: session.user_id,
+        actorType: "release_session",
+        actorId: session.id,
+        eventType: "release_sign_refused",
+        event: { kind: session.kind, reason: err.message },
+      });
+      return c.json({ error: "signing_refused", message: err.message }, 403);
+    }
+    throw err;
+  }
+
+  if (!(await recordDeveloperIdSignature({ id: session.id }))) {
+    return c.json(
+      {
+        error: "signing_refused",
+        message: `This session has used its ${DEVELOPER_ID_MAX_SIGNATURES} signatures.`,
+      },
+      403
+    );
+  }
+
+  const unlocked = await unlockDeveloperIdCredential(c, session);
+  if (!unlocked.ok) return unlocked.res;
+  const signature = await signAttributes({
+    distributionKeyPem: unlocked.credential.developerIdKeyPem,
+    signedAttributes,
+  });
+
+  await auditEvent({
+    userId: session.user_id,
+    actorType: "release_session",
+    actorId: session.id,
+    eventType: "release_signed",
+    event: { kind: session.kind, cdhash: validated.cdhash },
+  });
+  return c.json({ signature: toBase64(signature) });
+});
+
+// Apple's notary API with the broker's App Store Connect JWT: create a
+// submission (capped per session), then read back only the submissions this
+// session created. The file itself goes straight to Apple's S3 bucket with
+// the temporary credentials in the creation response.
+releaseRouter.all("/session/:id/:secret/notary/v2/*", async (c) => {
+  const loaded = await loadBySecret(c);
+  if (!loaded.ok) return loaded.res;
+  const { session } = loaded.value;
+  const wrongKind = requireKind(c, session, "developer-id");
+  if (wrongKind) return wrongKind;
+
+  const url = new URL(c.req.url);
+  const marker = "/notary/v2/";
+  const path = url.pathname.slice(url.pathname.indexOf(marker) + marker.length);
+  const method = c.req.method.toUpperCase();
+  const known = JSON.parse(session.notary_submission_ids_json) as string[];
+
+  let bodyText: string | null = null;
+  let refusal: string | null = null;
+  if (method === "POST" && path === "submissions" && !url.search) {
+    bodyText = await c.req.text();
+    let body: unknown = null;
+    try {
+      body = JSON.parse(bodyText);
+    } catch {
+      body = null;
+    }
+    if (bodyText.length > MAX_ASC_REQUEST_BYTES) {
+      refusal = "request too large";
+    } else if (!NotarySubmissionSchema.safeParse(body).success) {
+      refusal = "a submission takes only submissionName and sha256";
+    } else if (!notarySubmissionAllowed({ session })) {
+      refusal = "this session has used its notary submissions";
+    }
+  } else if (method === "GET" && !url.search) {
+    const match = /^submissions\/([^/]+)(\/logs)?$/.exec(path);
+    if (!match || !NOTARY_SUBMISSION_ID.test(match[1])) {
+      refusal = `GET ${path} is not allowed`;
+    } else if (!known.includes(match[1])) {
+      refusal = "that submission was not created in this session";
+    }
+  } else {
+    refusal = `${method} ${path} is not allowed`;
+  }
+  if (refusal) {
+    await auditEvent({
+      userId: session.user_id,
+      actorType: "release_session",
+      actorId: session.id,
+      eventType: "release_asc_refused",
+      event: { kind: session.kind, method, path, reason: refusal },
+    });
+    return c.json(
+      {
+        errors: [
+          { status: "403", code: "FORBIDDEN_BY_BROKER", detail: refusal },
+        ],
+      },
+      403
+    );
+  }
+
+  const jwt = await ascJwt(c, session);
+  if (!jwt.ok) return jwt.res;
+
+  const upstream = await fetch(`${NOTARY_API_ORIGIN}/notary/v2/${path}`, {
+    method,
+    headers: {
+      Authorization: `Bearer ${jwt.token}`,
+      Accept: "application/json",
+      ...(bodyText !== null ? { "Content-Type": "application/json" } : {}),
+    },
+    body: bodyText ?? undefined,
+  });
+  const responseBytes = new Uint8Array(await upstream.arrayBuffer());
+  if (responseBytes.length > MAX_ASC_RESPONSE_BYTES) {
+    return c.json({ error: "response_too_large" }, 502);
+  }
+
+  if (upstream.ok && method === "POST") {
+    let id: unknown = null;
+    try {
+      id = (
+        JSON.parse(new TextDecoder().decode(responseBytes)) as {
+          data?: { id?: unknown };
+        }
+      ).data?.id;
+    } catch {
+      id = null;
+    }
+    if (typeof id === "string" && NOTARY_SUBMISSION_ID.test(id)) {
+      await recordNotarySubmission({ id: session.id, submissionId: id });
+      await auditEvent({
+        userId: session.user_id,
+        actorType: "release_session",
+        actorId: session.id,
+        eventType: "release_notary_submitted",
+        event: { submission_id: id },
+      });
+    }
+  }
+
+  return new Response(responseBytes, {
+    status: upstream.status,
+    headers: {
+      "Content-Type":
+        upstream.headers.get("content-type") ?? "application/json",
+    },
+  });
 });
 
 releaseRouter.delete("/session/:id/:secret", async (c) => {

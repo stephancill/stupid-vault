@@ -38,8 +38,13 @@ function base64UrlJson(value: unknown): string {
 }
 
 // ES256 JWT for the App Store Connect API (max 20 minutes).
+// Any credential holding an App Store Connect key works (apple-release and
+// apple-developer-id both do).
 export async function createAscJwt(params: {
-  credential: AppleReleaseCredential;
+  credential: Pick<
+    AppleReleaseCredential,
+    "ascKeyId" | "ascIssuerId" | "ascKeyPem"
+  >;
   nowSeconds?: number;
 }): Promise<{ token: string; expiresAt: number }> {
   const now = params.nowSeconds ?? Math.floor(Date.now() / 1000);

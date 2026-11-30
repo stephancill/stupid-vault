@@ -1,4 +1,5 @@
 import { parseAppleReleaseCredential } from "../apple/credential";
+import { parseAppleDeveloperIdCredential } from "../apple/developerIdCredential";
 // Linked-account credential storage under passkey-gated encryption.
 // See docs/PASSKEY_CREDENTIAL_ENCRYPTION.md.
 //
@@ -113,6 +114,19 @@ export function deriveCredentialMetadata(params: {
         teamId: cred.teamId,
         ascKeyId: cred.ascKeyId,
         distributionCertificateId: cred.distributionCertificateId,
+      },
+    };
+  }
+
+  if (params.provider === "apple-developer-id") {
+    const cred = parseAppleDeveloperIdCredential(params.plaintext);
+    if (!cred) return null;
+    return {
+      apple_developer_id: {
+        teamId: cred.teamId,
+        ascKeyId: cred.ascKeyId,
+        developerIdCertificateId: cred.developerIdCertificateId,
+        developerIdCertificate: cred.developerIdCertificate,
       },
     };
   }
