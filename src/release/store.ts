@@ -10,8 +10,11 @@ function nowIso(): string {
   return new Date().toISOString();
 }
 
-// Approval for a new session or policy.
+// Approval for a new policy, which the user asks for from the app and approves at once.
 export const RELEASE_APPROVAL_TTL_MS = 10 * 60_000;
+// Approval for a release session. A CI run asks for it and may wait unattended, so it stays open for as long as a
+// GitHub-hosted job can run (6 hours); the run's own wait decides when it gives up.
+export const RELEASE_SESSION_APPROVAL_TTL_MS = 6 * 60 * 60_000;
 // An approved session ends at this hard cap, or after this much inactivity.
 export const RELEASE_SESSION_MAX_MS = 45 * 60_000;
 export const RELEASE_SESSION_IDLE_MS = 15 * 60_000;
@@ -233,7 +236,7 @@ export async function createReleaseSession(params: {
   const secret = `rs_${randomBase64Url(32)}`;
   const now = nowIso();
   const approvalExpiresAt = new Date(
-    Date.now() + RELEASE_APPROVAL_TTL_MS
+    Date.now() + RELEASE_SESSION_APPROVAL_TTL_MS
   ).toISOString();
   const database = await db();
   await database

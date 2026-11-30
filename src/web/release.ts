@@ -48,7 +48,7 @@ import {
   findActivePolicy,
   getReleaseSession,
   notarySubmissionAllowed,
-  RELEASE_APPROVAL_TTL_MS,
+  RELEASE_SESSION_APPROVAL_TTL_MS,
   type ReleaseKind,
   type ReleaseSessionRow,
   recordDeveloperIdSignature,
@@ -262,7 +262,7 @@ releaseRouter.post("/sessions", async (c) => {
       url: approvalPath({ kind: "release", id: created.sessionId }),
       tag: `release:${created.sessionId}`,
     },
-    ttlSeconds: Math.floor(RELEASE_APPROVAL_TTL_MS / 1000),
+    ttlSeconds: Math.floor(RELEASE_SESSION_APPROVAL_TTL_MS / 1000),
     urgency: "high",
   });
 

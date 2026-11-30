@@ -123,8 +123,11 @@ two session API routes below; they are never an identity for the proxy.
    workflow_ref, ref, sha, run id and attempt, actor), sends a Web Push
    (`Urgency: high`, tag `release:<id>`), lists it in the app inbox and returns
    `{ session_id, status, approval_expires_at }`. Approval expires after
-   10 minutes; the workflow asks after the unsigned build, so the prompt arrives
-   when the user is waiting for it.
+   6 hours, as long as a GitHub-hosted job can run, so a run can wait unattended
+   until the user gets to it; the workflow's own `approval-timeout-minutes`
+   decides when it gives up. It asks after the unsigned build, so the prompt
+   arrives when the build is ready. (Policy approvals still expire after 10
+   minutes.)
 2. The user approves on `/approve/release/:id` (run URL, commit, bundles,
    version) with their passkey, which releases the credential's DEK as a grant
    (target kind `release`) expiring with the session, or denies there.
