@@ -808,12 +808,16 @@ async function renderReleasesPage(
   const rows = policies
     .map((p) => {
       const bundles = (JSON.parse(p.bundle_ids_json) as string[]).join(", ");
+      const frameworks = (JSON.parse(p.framework_ids_json) as string[]).join(
+        ", "
+      );
       const pending = p.status === "PENDING_APPROVAL";
       const action = pending
         ? `<a href="${approvalPath({ kind: "release_policy", id: p.id })}">Confirm with passkey</a>`
         : "";
       return `<li><b>${escapeHtml(p.repository)}</b> · ${escapeHtml(p.workflow_path)} · ${escapeHtml(p.ref)}
         <div class="note">${escapeHtml(bundles)}${pending ? " · waiting for confirmation" : ""}</div>
+        ${frameworks ? `<div class="note">Frameworks: ${escapeHtml(frameworks)}</div>` : ""}
         <div>${action}
           <form class="inline" method="post" action="/app/releases/${escapeHtml(p.id)}/remove" data-confirm="Remove this policy? The workflow can no longer ask for releases.">
             <button type="submit">Remove</button>
@@ -831,6 +835,7 @@ async function renderReleasesPage(
       <label>Workflow file <input type="text" name="workflow_path" placeholder=".github/workflows/testflight.yml" required /></label>
       <label>Branch <input type="text" name="ref" value="refs/heads/main" required /></label>
       <label>Bundle IDs (app and extensions, one per line) <textarea name="bundle_ids" rows="3" required></textarea></label>
+      <label>Embedded frameworks (optional: the CFBundleIdentifier of each framework in the app's Frameworks folder, one per line) <textarea name="framework_ids" rows="3"></textarea></label>
       <button type="submit">Add policy</button>
     </form>
     <h2>Policies</h2>
@@ -862,14 +867,16 @@ appRouter.post("/releases", requireSessionPage, async (c) => {
   const repository = text("repository");
   const workflowPath = text("workflow_path");
   const ref = text("ref");
-  const bundleIds = [
+  const ids = (name: string) => [
     ...new Set(
-      text("bundle_ids")
+      text(name)
         .split(/[\s,]+/)
         .map((b) => b.trim())
         .filter(Boolean)
     ),
   ];
+  const bundleIds = ids("bundle_ids");
+  const frameworkIds = ids("framework_ids");
   if (!RELEASE_REPOSITORY.test(repository)) {
     return renderReleasesPage(c, "Repository must be owner/repo.");
   }
@@ -895,12 +902,23 @@ appRouter.post("/releases", requireSessionPage, async (c) => {
       "Enter one to ten exact bundle IDs (no wildcards)."
     );
   }
+  if (
+    frameworkIds.length > 20 ||
+    !frameworkIds.every((f) => RELEASE_BUNDLE.test(f)) ||
+    frameworkIds.some((f) => bundleIds.includes(f))
+  ) {
+    return renderReleasesPage(
+      c,
+      "Enter up to twenty exact framework identifiers (no wildcards), none of them a bundle ID."
+    );
+  }
   const id = await createReleasePolicy({
     userId,
     repository,
     workflowPath,
     ref,
     bundleIds,
+    frameworkIds,
   });
   return c.redirect(approvalPath({ kind: "release_policy", id }), 303);
 });

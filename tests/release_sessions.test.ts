@@ -36,6 +36,7 @@ const BASE = "https://broker.example";
 const TEAM = "TEAMID1234";
 const BUNDLE = "net.example.app";
 const EXTENSION = "net.example.app.NotificationService";
+const FRAMEWORK = "org.example.Runtime";
 
 // --- DER helpers for building what stupid-app sends ---
 
@@ -306,6 +307,38 @@ test("signing requests for other bundles, teams or digests are refused", async (
   ).toThrow();
 });
 
+test("an approved embedded framework's CodeDirectory is accepted; an unlisted one is not", async () => {
+  const cd = codeDirectory(FRAMEWORK, TEAM);
+  const attrs = await signedAttributes(cd);
+  const result = await validateSigningRequest({
+    codeDirectory: cd,
+    signedAttributes: attrs,
+    teamId: TEAM,
+    approvedBundleIds: [BUNDLE],
+    approvedFrameworkIds: [FRAMEWORK],
+  });
+  expect(result.bundleId).toBe(FRAMEWORK);
+  await expect(
+    validateSigningRequest({
+      codeDirectory: cd,
+      signedAttributes: attrs,
+      teamId: TEAM,
+      approvedBundleIds: [BUNDLE],
+    })
+  ).rejects.toThrow("is not approved for this session");
+  // A framework from another team is refused like a bundle would be.
+  const otherTeam = codeDirectory(FRAMEWORK, "OTHERTEAM1");
+  await expect(
+    validateSigningRequest({
+      codeDirectory: otherTeam,
+      signedAttributes: await signedAttributes(otherTeam),
+      teamId: TEAM,
+      approvedBundleIds: [BUNDLE],
+      approvedFrameworkIds: [FRAMEWORK],
+    })
+  ).rejects.toThrow("team does not match");
+});
+
 // --- OIDC ---
 
 const oidcKeys = (await crypto.subtle.generateKey(
@@ -476,6 +509,7 @@ test("a release session runs from request to signature without exposing keys", a
     workflowPath: WORKFLOW,
     ref: "refs/heads/main",
     bundleIds: [BUNDLE, EXTENSION],
+    frameworkIds: [FRAMEWORK],
   });
   expect(await activateReleasePolicy({ id: policyId, userId })).toBe(true);
 
@@ -699,6 +733,17 @@ test("a release session runs from request to signature without exposing keys", a
   const other = codeDirectory("net.other.app", TEAM);
   expect((await sign(other, await signedAttributes(other))).status).toBe(403);
 
+  // The policy's embedded framework: signed once, like a bundle; another
+  // framework isn't.
+  const framework = codeDirectory(FRAMEWORK, TEAM);
+  const frameworkAttrs = await signedAttributes(framework);
+  expect((await sign(framework, frameworkAttrs)).status).toBe(200);
+  expect((await sign(framework, frameworkAttrs)).status).toBe(403);
+  const unlisted = codeDirectory("org.example.Other", TEAM);
+  expect((await sign(unlisted, await signedAttributes(unlisted))).status).toBe(
+    403
+  );
+
   expect((await call(sessionPath, { method: "DELETE" })).status).toBe(200);
   expect((await call(`${sessionPath}/info`)).status).toBe(410);
   const grants = (await database
@@ -767,6 +812,7 @@ test("the Releases page adds a pending policy and the approval pages render both
     workflow_path: WORKFLOW,
     ref: "refs/heads/main",
     bundle_ids: `${BUNDLE}\n${EXTENSION}`,
+    framework_ids: FRAMEWORK,
   });
   const added = await app.request(`${BASE}/app/releases`, {
     method: "POST",
@@ -785,11 +831,13 @@ test("the Releases page adds a pending policy and the approval pages render both
   ).text();
   expect(policyPage).toContain("Allow CI releases");
   expect(policyPage).toContain(EXTENSION);
+  expect(policyPage).toContain(FRAMEWORK);
 
   const releases = await (
     await app.request(`${BASE}/app/releases`, { headers })
   ).text();
   expect(releases).toContain("waiting for confirmation");
+  expect(releases).toContain(`Frameworks: ${FRAMEWORK}`);
 
   const bad = await app.request(`${BASE}/app/releases`, {
     method: "POST",
@@ -805,6 +853,21 @@ test("the Releases page adds a pending policy and the approval pages render both
     }).toString(),
   });
   expect(await bad.text()).toContain("no wildcards");
+  const badFramework = await app.request(`${BASE}/app/releases`, {
+    method: "POST",
+    headers: {
+      ...headers,
+      "Content-Type": "application/x-www-form-urlencoded",
+    },
+    body: new URLSearchParams({
+      repository: REPO,
+      workflow_path: WORKFLOW,
+      ref: "refs/heads/main",
+      bundle_ids: BUNDLE,
+      framework_ids: "org.example.*",
+    }).toString(),
+  });
+  expect(await badFramework.text()).toContain("exact framework identifiers");
 
   // A pending release request shows the run on its approval page and in the inbox.
   await saveLinkedCredential({
@@ -841,6 +904,8 @@ test("the Releases page adds a pending policy and the approval pages render both
     await app.request(`${BASE}/approve/release/${session_id}`, { headers })
   ).text();
   expect(releasePage).toContain("TestFlight release request");
+  // The session copied the policy's frameworks, and its approval shows them.
+  expect(releasePage).toContain(FRAMEWORK);
   expect(releasePage).toContain(
     `https://github.com/${REPO}/actions/runs/1001/attempts/1`
   );

@@ -23,6 +23,7 @@ export type ReleasePolicyRow = {
   workflow_path: string;
   ref: string;
   bundle_ids_json: string;
+  framework_ids_json: string;
   status: string;
   created_at: string;
   approval_expires_at: string;
@@ -34,13 +35,16 @@ export async function createReleasePolicy(params: {
   workflowPath: string;
   ref: string;
   bundleIds: string[];
+  // Embedded frameworks' CodeDirectory identifiers the policy also lets a
+  // release sign (no profile, never an App Store Connect bundle).
+  frameworkIds?: string[];
 }): Promise<string> {
   const id = ulid();
   const now = nowIso();
   const database = await db();
   await database
     .query(
-      "INSERT INTO release_policies (id, user_id, repository, workflow_path, ref, bundle_ids_json, status, created_at, updated_at, approval_expires_at) VALUES (?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', ?, ?, ?);"
+      "INSERT INTO release_policies (id, user_id, repository, workflow_path, ref, bundle_ids_json, framework_ids_json, status, created_at, updated_at, approval_expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', ?, ?, ?);"
     )
     .run(
       id,
@@ -49,6 +53,7 @@ export async function createReleasePolicy(params: {
       params.workflowPath,
       params.ref,
       JSON.stringify(params.bundleIds),
+      JSON.stringify(params.frameworkIds ?? []),
       now,
       now,
       new Date(Date.now() + RELEASE_APPROVAL_TTL_MS).toISOString()
@@ -62,7 +67,7 @@ export async function listReleasePolicies(
   const database = await db();
   return database
     .query(
-      "SELECT id, user_id, repository, workflow_path, ref, bundle_ids_json, status, created_at, approval_expires_at FROM release_policies WHERE user_id = ? AND status IN ('ACTIVE', 'PENDING_APPROVAL') ORDER BY created_at DESC;"
+      "SELECT id, user_id, repository, workflow_path, ref, bundle_ids_json, framework_ids_json, status, created_at, approval_expires_at FROM release_policies WHERE user_id = ? AND status IN ('ACTIVE', 'PENDING_APPROVAL') ORDER BY created_at DESC;"
     )
     .all<ReleasePolicyRow>(userId);
 }
@@ -73,7 +78,7 @@ export async function getReleasePolicy(
   const database = await db();
   return (await database
     .query(
-      "SELECT id, user_id, repository, workflow_path, ref, bundle_ids_json, status, created_at, approval_expires_at FROM release_policies WHERE id = ?;"
+      "SELECT id, user_id, repository, workflow_path, ref, bundle_ids_json, framework_ids_json, status, created_at, approval_expires_at FROM release_policies WHERE id = ?;"
     )
     .get(id)) as ReleasePolicyRow | null;
 }
@@ -86,7 +91,7 @@ export async function findActivePolicy(params: {
   const database = await db();
   return (await database
     .query(
-      "SELECT id, user_id, repository, workflow_path, ref, bundle_ids_json, status, created_at, approval_expires_at FROM release_policies WHERE repository = ? AND workflow_path = ? AND ref = ? AND status = 'ACTIVE';"
+      "SELECT id, user_id, repository, workflow_path, ref, bundle_ids_json, framework_ids_json, status, created_at, approval_expires_at FROM release_policies WHERE repository = ? AND workflow_path = ? AND ref = ? AND status = 'ACTIVE';"
     )
     .get(
       params.repository,
@@ -148,6 +153,7 @@ export type ReleaseSessionRow = {
   run_attempt: string;
   actor: string;
   bundle_ids_json: string;
+  framework_ids_json: string;
   version: string;
   build_number: string;
   status: string;
@@ -166,7 +172,7 @@ export type ReleaseSessionRow = {
 };
 
 const SESSION_COLUMNS =
-  "id, user_id, policy_id, repository, workflow_ref, ref, sha, run_id, run_attempt, actor, bundle_ids_json, version, build_number, status, created_at, approval_expires_at, expires_at, last_activity_at, session_secret_hash, secret_delivered_at, app_ids_json, bundle_resource_ids_json, build_ids_json, build_upload_ids_json, build_upload_file_ids_json, signed_bundle_ids_json";
+  "id, user_id, policy_id, repository, workflow_ref, ref, sha, run_id, run_attempt, actor, bundle_ids_json, framework_ids_json, version, build_number, status, created_at, approval_expires_at, expires_at, last_activity_at, session_secret_hash, secret_delivered_at, app_ids_json, bundle_resource_ids_json, build_ids_json, build_upload_ids_json, build_upload_file_ids_json, signed_bundle_ids_json";
 
 export async function createReleaseSession(params: {
   userId: string;
@@ -179,6 +185,8 @@ export async function createReleaseSession(params: {
   runAttempt: string;
   actor: string;
   bundleIds: string[];
+  // Copied from the policy, so the approval covers exactly these.
+  frameworkIds: string[];
   version: string;
   buildNumber: string;
 }): Promise<{ sessionId: string; approvalExpiresAt: string }> {
@@ -191,7 +199,7 @@ export async function createReleaseSession(params: {
   const database = await db();
   await database
     .query(
-      `INSERT INTO release_sessions (id, user_id, policy_id, repository, workflow_ref, ref, sha, run_id, run_attempt, actor, bundle_ids_json, version, build_number, status, created_at, updated_at, approval_expires_at, session_secret_hash, session_secret_ciphertext) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', ?, ?, ?, ?, ?);`
+      `INSERT INTO release_sessions (id, user_id, policy_id, repository, workflow_ref, ref, sha, run_id, run_attempt, actor, bundle_ids_json, framework_ids_json, version, build_number, status, created_at, updated_at, approval_expires_at, session_secret_hash, session_secret_ciphertext) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', ?, ?, ?, ?, ?);`
     )
     .run(
       id,
@@ -205,6 +213,7 @@ export async function createReleaseSession(params: {
       params.runAttempt,
       params.actor,
       JSON.stringify(params.bundleIds),
+      JSON.stringify(params.frameworkIds),
       params.version,
       params.buildNumber,
       now,
@@ -307,7 +316,8 @@ export async function saveLearnedScope(params: {
   }
 }
 
-// Records a signature; false when this bundle was already signed in the session.
+// Records a signature; false when this bundle (or framework) was already
+// signed in the session.
 export async function recordSignedBundle(params: {
   session: ReleaseSessionRow;
   bundleId: string;

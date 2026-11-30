@@ -177,16 +177,22 @@ export async function sha256(bytes: Uint8Array): Promise<Uint8Array> {
   );
 }
 
-// Validates a signing request against the session and returns the bundle id
-// it signs. Throws SigningRequestError when anything doesn't match.
+// Validates a signing request against the session and returns the identifier
+// it signs: an approved bundle id, or an approved embedded framework's
+// identifier (frameworks are signed as their own leaves before the bundle
+// that seals them). Throws SigningRequestError when anything doesn't match.
 export async function validateSigningRequest(params: {
   codeDirectory: Uint8Array;
   signedAttributes: Uint8Array;
   teamId: string;
   approvedBundleIds: string[];
+  approvedFrameworkIds?: string[];
 }): Promise<{ bundleId: string; cdhash: string }> {
   const info = parseCodeDirectory(params.codeDirectory);
-  if (!params.approvedBundleIds.includes(info.identifier)) {
+  if (
+    !params.approvedBundleIds.includes(info.identifier) &&
+    !(params.approvedFrameworkIds ?? []).includes(info.identifier)
+  ) {
     throw new SigningRequestError(
       `CodeDirectory identifier ${info.identifier} is not approved for this session`
     );

@@ -82,6 +82,18 @@ ten, no wildcards). Adding creates a `PENDING_APPROVAL` policy and opens
 session cookie alone cannot widen what CI may release. An active policy for the
 same workflow is replaced. Removing a policy needs only the session.
 
+A policy may also list embedded frameworks (optional, at most twenty, exact, no
+wildcards, none of them one of its bundle ids): the `CFBundleIdentifier` of each
+dynamic framework in the app's `Frameworks/`, such as
+`org.nativescript.NativeScript`. `stupid-app` signs each one as its own leaf
+(no profile, no entitlements) under that identifier and the team id before the
+bundle that seals it, so without the list the broker refuses the first framework
+(`CodeDirectory identifier … is not approved for this session`). Frameworks get
+no provisioning profile and are never App Store Connect bundles: they widen only
+what `/sign` accepts. A session copies the policy's list when it is created
+(`release_sessions.framework_ids_json`), so the release approval shows, and
+covers, exactly the frameworks it may sign; both approval pages list them.
+
 ## Authentication: GitHub OIDC
 
 `src/release/oidc.ts`. The workflow requests an OIDC token
@@ -174,17 +186,21 @@ Request `{ codeDirectory, signedAttributes }` (base64; the DER SET the signature
 covers), response `{ signature }` (base64). `src/apple/signing.ts`:
 
 1. Parses the CodeDirectory (SHA-256 only) and requires its identifier to be an
-   approved bundle id and its team id to be the credential's team.
+   approved bundle id or one of the session's embedded framework identifiers,
+   and its team id to be the credential's team.
 2. Requires the signed attributes to be exactly content type (id-data), message
    digest, the Apple cdhash plist (one `cdhashes` entry: the first 20 bytes) and
    the Apple cdhashes attribute, all naming that CodeDirectory's SHA-256, in DER
    order, with nothing else (no signing time or timestamp).
-3. Allows one signature per bundle id per session (`stupid-app` settles the
-   signature size with a placeholder and signs once per bundle).
+3. Allows one signature per bundle id or framework identifier per session
+   (`stupid-app` settles the signature size with a placeholder and signs once
+   per bundle). A framework embedded in two bundles of one release would need
+   two signatures and is refused the second time.
 4. Signs with the distribution key (RSASSA-PKCS1-v1_5, SHA-256). The bundle id and
    cdhash are audited (`release_signed`); refusals too (`release_sign_refused`).
 
-So the endpoint only ever signs a code signature for an approved bundle.
+So the endpoint only ever signs a code signature for an approved bundle or a
+framework the policy lists.
 
 ## GitHub workflow (next)
 
@@ -207,7 +223,7 @@ Manual trigger only (`workflow_dispatch`).
 
 | Scenario | Exposure |
 |---|---|
-| Runner compromised during a session | Code signatures and allowlisted ASC requests for that session's bundles until it closes; no keys |
+| Runner compromised during a session | Code signatures and allowlisted ASC requests for that session's bundles until it closes, and one code signature per listed framework identifier (for any code under that identifier); no keys |
 | Repository compromised | A release session request; still needs the user's passkey approval |
 | Another of the user's repositories compromised | Nothing for bundles outside its policy |
 | GitHub OIDC signing key compromised | Session requests for any policy; still need passkey approval |
@@ -220,6 +236,9 @@ uses it reaches production: migrations are applied manually
 (`wrangler d1 migrations apply permissions-broker --remote`), while pushes to
 `main` deploy the code.
 
+Migration `0020_release_framework_ids.sql` (embedded frameworks) likewise goes to
+D1 before its code reaches `main`.
+
 ## Verification (2026-11-21)
 
 - `tests/release_sessions.test.ts`: allowlist allows and refuses, scope learning,
@@ -229,6 +248,11 @@ uses it reaches production: migrations are applied manually
   URL returned once and only to the same run, `info`, an ASC request carrying a
   JWT that verifies with the stored key, a refused request never reaching Apple,
   one signature per bundle that verifies with the certificate's key, and close.
+- Embedded frameworks (2026-11-30): a listed framework's CodeDirectory is signed
+  once per session and an unlisted one or another team's is refused; the
+  Releases page stores the list, refuses wildcards, and both approval pages show
+  it. Found when stupid agent's first CI release (NativeScript and llama.cpp
+  frameworks) was refused at `org.nativescript.NativeScript`.
 - A signing request captured from `stupid-app` 0.0.31 (`release archive` through
   a local stand-in) passes the signing checks and is refused for another bundle.
 - A JWT from `createAscJwt` with a real team key reads a distribution certificate

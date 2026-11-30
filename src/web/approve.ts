@@ -228,6 +228,7 @@ async function loadTarget(
     const session = await getReleaseSession(id);
     if (!session) return null;
     const bundleIds = JSON.parse(session.bundle_ids_json) as string[];
+    const frameworkIds = JSON.parse(session.framework_ids_json) as string[];
     return {
       kind,
       id: session.id,
@@ -235,7 +236,7 @@ async function loadTarget(
       status: session.status,
       approvalExpiresAt: session.approval_expires_at,
       requestHash: await sha256Hex(
-        `release:${session.repository}:${session.sha}:${session.run_id}:${bundleIds.join(",")}:${session.version}:${session.build_number}`
+        `release:${session.repository}:${session.sha}:${session.run_id}:${bundleIds.join(",")}:${session.version}:${session.build_number}${frameworkIds.length > 0 ? `:${frameworkIds.join(",")}` : ""}`
       ),
       heading: "TestFlight release request",
       apiKeyLabel: `GitHub Actions (${session.actor})`,
@@ -248,10 +249,15 @@ async function loadTarget(
           `https://github.com/${session.repository}/actions/runs/${session.run_id}/attempts/${session.run_attempt}`,
         ],
         ["Bundles", bundleIds.join(", ")],
+        ...(frameworkIds.length > 0
+          ? [["Frameworks", frameworkIds.join(", ")] as [string, string]]
+          : []),
         ["Version", `${session.version} (${session.build_number})`],
       ],
       details: [
-        "Signs one build of each bundle with your distribution key and lets the run upload it to App Store Connect (internal TestFlight).",
+        frameworkIds.length > 0
+          ? "Signs one build of each bundle and embedded framework with your distribution key and lets the run upload it to App Store Connect (internal TestFlight)."
+          : "Signs one build of each bundle with your distribution key and lets the run upload it to App Store Connect (internal TestFlight).",
         "The keys stay in the broker. The session ends after 45 minutes or 15 minutes without requests.",
       ],
       consentHint: null,
@@ -265,6 +271,7 @@ async function loadTarget(
     const policy = await getReleasePolicy(id);
     if (!policy) return null;
     const bundleIds = JSON.parse(policy.bundle_ids_json) as string[];
+    const frameworkIds = JSON.parse(policy.framework_ids_json) as string[];
     return {
       kind,
       id: policy.id,
@@ -272,7 +279,7 @@ async function loadTarget(
       status: policy.status,
       approvalExpiresAt: policy.approval_expires_at,
       requestHash: await sha256Hex(
-        `release_policy:${policy.repository}:${policy.workflow_path}:${policy.ref}:${bundleIds.join(",")}`
+        `release_policy:${policy.repository}:${policy.workflow_path}:${policy.ref}:${bundleIds.join(",")}${frameworkIds.length > 0 ? `:${frameworkIds.join(",")}` : ""}`
       ),
       heading: "Allow CI releases",
       apiKeyLabel: "You (Releases page)",
@@ -281,9 +288,17 @@ async function loadTarget(
         ["Workflow", policy.workflow_path],
         ["Branch", policy.ref],
         ["Bundles", bundleIds.join(", ")],
+        ...(frameworkIds.length > 0
+          ? [["Frameworks", frameworkIds.join(", ")] as [string, string]]
+          : []),
       ],
       details: [
         "Lets this workflow ask for TestFlight releases of these bundles. Each release still needs your approval.",
+        ...(frameworkIds.length > 0
+          ? [
+              "Releases may also sign these embedded frameworks with your distribution key, once each per release.",
+            ]
+          : []),
       ],
       consentHint: null,
       credentialProvider: null,

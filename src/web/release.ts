@@ -190,6 +190,7 @@ releaseRouter.post("/sessions", async (c) => {
     runAttempt: claims.run_attempt,
     actor: claims.actor,
     bundleIds,
+    frameworkIds: JSON.parse(policy.framework_ids_json) as string[],
     version: parsed.data.version,
     buildNumber: parsed.data.build_number,
   });
@@ -545,6 +546,7 @@ releaseRouter.post("/session/:id/:secret/sign", async (c) => {
       signedAttributes,
       teamId: meta.teamId,
       approvedBundleIds: JSON.parse(session.bundle_ids_json) as string[],
+      approvedFrameworkIds: JSON.parse(session.framework_ids_json) as string[],
     });
   } catch (err) {
     if (err instanceof SigningRequestError) {
