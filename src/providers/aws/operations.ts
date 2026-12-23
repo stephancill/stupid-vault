@@ -1,35 +1,36 @@
 import { bodyKind, mediaType } from "../../proxy/contentType";
 import type { ProxyUpstreamRequest } from "../../proxy/provider";
-import type { RestRoute } from "./lambdaRoutes";
-import { s3Operation } from "./s3Operations";
-import { type AwsService, allowedAwsHosts, resolveAwsHost } from "./services";
+import { AWS_HOST_HELP, type AwsHost, resolveAwsHost } from "./services";
 
-// Works out which AWS operation a request runs, and refuses requests AWS might
-// read differently from the approval page. Runs when a request is created, when
-// it is shown and again right before it is signed.
+// Reads what an AWS request does, for any service, from how AWS protocols name
+// operations: X-Amz-Target, Action= in a form body, a /service/../operation/.. path,
+// or else the method and path. The user approves every request, so this only refuses
+// what would make the approval page wrong, and calls that hand out AWS keys.
 
 export class AwsRequestError extends Error {}
 
 export type AwsOperation = {
-  service: AwsService;
-  region: string;
-  // Null when the method and path don't match an operation we know.
+  host: AwsHost;
+  // The operation AWS is told to run. Null for REST requests, which are described
+  // by method and path, and for unclear ones.
   name: string | null;
-  // The operation acts on this host + path rather than on something in the body.
-  resourceInPath: boolean;
+  // POST / without an operation name: nothing says what it does.
+  unclear: boolean;
+  // Body fields that name what the operation acts on.
   resources: string[];
   // Decoded form fields, for the approval page.
   fields: Array<[string, string]>;
-  s3?: { bucket: string; key: string };
 };
 
-// Headers the broker sets itself, plus one SDKs add that has no effect.
-const REPLACED_HEADERS = new Set([
-  "x-amz-date",
-  "x-amz-security-token",
-  "x-amz-content-sha256",
-  "x-amz-user-agent",
-]);
+// These would let the agent keep using AWS without the vault. STS exists to hand
+// out credentials, so only its identity check is allowed.
+const BLOCKED_IAM_OPERATIONS = [
+  "createaccesskey",
+  "createloginprofile",
+  "updateloginprofile",
+  "createservicespecificcredential",
+  "resetservicespecificcredential",
+];
 
 // Escapes characters that could make text on the approval page look different
 // from what it is (controls, bidirectional overrides, invisible characters).
@@ -85,236 +86,126 @@ function parseFormBody(text: string): Array<[string, string]> {
     .split("&")
     .filter(Boolean)
     .map((pair) => {
-      const eq = pair.indexOf("=");
-      if (eq < 1) fail("form body fields must be name=value");
+      const [rawName] = pair.split("=", 1);
       let name: string;
       let value: string;
       try {
-        name = decodeURIComponent(pair.slice(0, eq));
-        value = decodeURIComponent(pair.slice(eq + 1).replace(/\+/g, " "));
+        name = decodeURIComponent(rawName.replace(/\+/g, " "));
+        value = decodeURIComponent(
+          pair.slice(rawName.length + 1).replace(/\+/g, " ")
+        );
       } catch {
         fail("the form body must be percent-encoded UTF-8");
       }
-      if (!/^[A-Za-z][A-Za-z0-9._]*$/.test(name)) {
-        fail(`invalid form field name: ${printable(name).slice(0, 100)}`);
-      }
       if (seen.has(name.toLowerCase())) {
-        fail(`form field ${name} is given more than once`);
+        fail(
+          `form field ${printable(name).slice(0, 100)} is given more than once`
+        );
       }
       seen.add(name.toLowerCase());
-      if (/^(awsaccesskeyid|signature)/i.test(name)) {
-        fail("signing parameters are not allowed; the broker signs requests");
-      }
       return [name, value] as [string, string];
     });
 }
 
-function pickResources(service: AwsService, body: unknown): string[] {
-  if (!body || typeof body !== "object" || Array.isArray(body)) return [];
-  const record = body as Record<string, unknown>;
-  return service.resourceFields
-    .filter((f) => Object.hasOwn(record, f) && record[f] != null)
-    .map((f) => {
-      const v = record[f];
-      return `${f}: ${printable(typeof v === "string" ? v : JSON.stringify(v))}`;
-    });
-}
-
-function matchRoute(
-  routes: RestRoute[],
-  method: string,
-  url: URL
-): { name: string; params: string[] } | null {
-  const actual = url.pathname
-    .replace(/\/$/, "")
-    .split("/")
-    .map(decodeURIComponent);
-  let found: { name: string; params: string[] } | null = null;
-  for (const [routeMethod, template, name] of routes) {
-    if (routeMethod !== method) continue;
-    const [path, query] = template.split("?");
-    const expected = path.split("/");
-    if (expected.length !== actual.length) continue;
-    if (query) {
-      const [k, v] = query.split("=");
-      if (url.searchParams.get(k) !== v) continue;
-    }
-    const params: string[] = [];
-    const matches = expected.every((part, i) => {
-      if (!part.startsWith("{")) return part === actual[i];
-      params.push(`${part.slice(1, -1)}: ${printable(actual[i])}`);
-      return actual[i] !== "";
-    });
-    if (!matches) continue;
-    // A route that also matched on the query is the more specific one.
-    if (query) return { name, params };
-    found ??= { name, params };
-  }
-  return found;
-}
-
-function checkOperationAllowed(service: AwsService, name: string): void {
-  const is = (o: string) => o.toLowerCase() === name.toLowerCase();
-  if (service.onlyOperations && !service.onlyOperations.some(is)) {
-    fail(
-      `${service.label} ${name} is blocked: only ${service.onlyOperations.join(", ")} is allowed, because other calls return AWS credentials`
+// Fields such as logGroupName, FunctionName, RoleArn, InstanceId.1, QuotaCode.
+function pickResources(fields: Array<[string, unknown]>): string[] {
+  return fields
+    .filter(
+      ([k, v]) =>
+        /(name|arn|id|identifier|code|bucket|key)s?(\.member)?(\.\d+)?$/i.test(
+          k
+        ) &&
+        v != null &&
+        v !== ""
+    )
+    .map(
+      ([k, v]) =>
+        `${printable(k)}: ${printable(typeof v === "string" ? v : JSON.stringify(v))}`
     );
-  }
-  if (service.blockedOperations?.some(is)) {
-    fail(
-      `${service.label} ${name} is blocked: it creates or hands out credentials that would work without the vault`
-    );
-  }
-}
-
-function checkHeaders(req: ProxyUpstreamRequest, service: AwsService): void {
-  const dropped = req.droppedHeaders?.find(
-    (h) => h.startsWith("x-amz-") && !REPLACED_HEADERS.has(h)
-  );
-  // Dropping one silently would change what the request does (for example
-  // x-amz-copy-source turns an upload into a copy).
-  if (dropped) fail(`header not supported for AWS: ${dropped}`);
-  for (const [k, v] of Object.entries(req.headers)) {
-    if (!/^[\x20-\x7e]*$/.test(v)) fail(`header ${k} must be printable ASCII`);
-  }
-  if (service.style !== "json" && req.headers["x-amz-target"] != null) {
-    fail(`x-amz-target is not used by ${service.label}`);
-  }
-  const charset = req.headers["content-type"]?.match(
-    /charset\s*=\s*"?([^";]*)/i
-  );
-  if (charset && charset[1].trim().toLowerCase() !== "utf-8") {
-    fail("the content-type charset must be utf-8");
-  }
 }
 
 export function readAwsRequest(req: ProxyUpstreamRequest): AwsOperation {
   const { url } = req;
-  const method = req.method.toUpperCase();
   const host = resolveAwsHost(url);
-  if (!host) {
-    fail(`AWS host not allowed. Allowed: ${allowedAwsHosts().join(", ")}`);
-  }
-  const { service, region } = host;
-  checkHeaders(req, service);
+  if (!host) fail(`AWS host not allowed: ${AWS_HOST_HELP}`);
 
-  const query = [...url.searchParams.keys()];
-  if (query.some((k) => /^(x-amz-|awsaccesskeyid$|signature$)/i.test(k))) {
-    fail("signing parameters are not allowed; the broker signs requests");
+  for (const [k, v] of Object.entries(req.headers)) {
+    if (!/^[\x20-\x7e]*$/.test(v)) fail(`header ${k} must be printable ASCII`);
   }
-
   const contentType = req.headers["content-type"];
+  const charset = contentType?.match(/charset\s*=\s*"?([^";]*)/i);
+  if (charset && charset[1].trim().toLowerCase() !== "utf-8") {
+    fail("the content-type charset must be utf-8");
+  }
+  for (const k of url.searchParams.keys()) {
+    if (
+      /^(x-amz-(algorithm|credential|date|expires|security-token|signature|signedheaders)|awsaccesskeyid)$/i.test(
+        k
+      )
+    ) {
+      fail("signing parameters are not allowed; the broker signs requests");
+    }
+    if (/^action$/i.test(k)) fail("send Action in a form body, not the query");
+  }
+
   const text = req.bodyBytes?.byteLength
     ? new TextDecoder().decode(req.bodyBytes)
-    : null;
-  const base = { service, region, fields: [], resources: [] };
+    : "";
+  const names: string[] = [];
+  let resources: string[] = [];
+  let fields: Array<[string, string]> = [];
 
-  if (service.style === "s3") {
-    if (/%2f/i.test(url.pathname)) {
-      fail("write slashes in the S3 key as /, not %2F");
+  const target = req.headers["x-amz-target"];
+  if (target != null) {
+    const name = target.match(/^[\w.]+\.([A-Za-z]\w*)$/)?.[1];
+    if (!name) fail("x-amz-target must be <Service>.<Operation>");
+    names.push(name);
+  }
+  const inPath = url.pathname.match(
+    /^\/service\/[\w.]+\/operation\/([A-Za-z]\w*)\/?$/
+  )?.[1];
+  if (inPath) names.push(inPath);
+
+  // S3 bodies are the caller's own files, not parameters.
+  if (text && host.signingName !== "s3") {
+    if (mediaType(contentType) === "application/x-www-form-urlencoded") {
+      fields = parseFormBody(text);
+      const action = fields.find(([k]) => k.toLowerCase() === "action")?.[1];
+      if (action != null) {
+        if (!/^[A-Za-z]\w*$/.test(action)) fail("invalid Action");
+        names.push(action);
+      }
+      resources = pickResources(fields);
+    } else if (bodyKind(contentType) === "json") {
+      const json = parseJsonBody(text);
+      if (json && typeof json === "object" && !Array.isArray(json)) {
+        resources = pickResources(Object.entries(json));
+      }
     }
-    const [bucket, ...rest] = url.pathname
-      .slice(1)
-      .split("/")
-      .map(decodeURIComponent);
-    const key = rest.join("/");
-    if (bucket ? !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(bucket) : key) {
+  }
+  if (names.length > 1) fail("the request names more than one operation");
+  const name = names[0] ?? null;
+
+  if (host.signingName === "sts" || host.signingName === "iam") {
+    if (!name) fail(`${host.service} requests need Action=<Operation>`);
+    const lower = name.toLowerCase();
+    if (host.signingName === "sts" && lower !== "getcalleridentity") {
       fail(
-        "use path-style S3 URLs: https://s3.<region>.amazonaws.com/bucket/key"
+        `STS ${name} is blocked: only GetCallerIdentity is allowed, because other calls return AWS credentials`
       );
     }
-    if (query.some((q) => q.toLowerCase() === "session")) {
-      fail("S3 CreateSession is blocked: it returns AWS credentials");
-    }
-    const name = s3Operation({ method, bucket, key, query });
-    // Uploads may be binary; anything else must be readable when approving.
-    if (text && name !== "PutObject" && bodyKind(contentType) === "binary") {
-      fail("set a JSON, XML or text content-type for this S3 request");
-    }
-    const resource = printable(key ? `${bucket}/${key}` : bucket);
-    return {
-      ...base,
-      name,
-      resourceInPath: true,
-      resources: resource ? [resource] : [],
-      s3: { bucket, key },
-    };
-  }
-
-  if (service.style === "rest-json") {
-    if (url.pathname.includes("//")) fail("the path must not contain //");
-    if (text && bodyKind(contentType) !== "json") {
-      fail(`${service.label} requests need content-type: application/json`);
-    }
-    const json = text ? parseJsonBody(text) : null;
-    const route = matchRoute(service.routes ?? [], method, url);
-    if (route) checkOperationAllowed(service, route.name);
-    return {
-      ...base,
-      name: route?.name ?? null,
-      resourceInPath: true,
-      resources: [...(route?.params ?? []), ...pickResources(service, json)],
-    };
-  }
-
-  // Both remaining styles send every operation to POST / and name it elsewhere.
-  if (method !== "POST" || url.pathname !== "/" || query.length > 0) {
-    fail(
-      `${service.label} requests must be POST https://${url.host}/ without a query`
-    );
-  }
-
-  if (service.style === "json") {
-    const ct = mediaType(contentType);
-    if (
-      ct !== "application/x-amz-json-1.1" &&
-      ct !== "application/x-amz-json-1.0"
-    ) {
+    if (BLOCKED_IAM_OPERATIONS.includes(lower)) {
       fail(
-        `${service.label} requests need content-type: application/x-amz-json-1.1`
+        `IAM ${name} is blocked: it hands out credentials that would work without the vault`
       );
     }
-    const [prefix, name, ...more] = (req.headers["x-amz-target"] ?? "").split(
-      "."
-    );
-    if (
-      prefix !== service.targetPrefix ||
-      more.length > 0 ||
-      !/^[A-Za-z][A-Za-z0-9]*$/.test(name ?? "")
-    ) {
-      fail(
-        `${service.label} requests need x-amz-target: ${service.targetPrefix}.<Operation>`
-      );
-    }
-    const json = parseJsonBody(text ?? "");
-    if (!json || typeof json !== "object" || Array.isArray(json)) {
-      fail("the body must be a JSON object ({} for no parameters)");
-    }
-    checkOperationAllowed(service, name);
-    return {
-      ...base,
-      name,
-      resourceInPath: false,
-      resources: pickResources(service, json),
-    };
   }
 
-  if (mediaType(contentType) !== "application/x-www-form-urlencoded") {
-    fail(
-      `${service.label} requests need content-type: application/x-www-form-urlencoded`
-    );
-  }
-  const fields = parseFormBody(text ?? "");
-  const name = fields.find(([k]) => k === "Action")?.[1];
-  if (!name || !/^[A-Za-z][A-Za-z0-9]*$/.test(name)) {
-    fail("the form body needs exactly one Action=<Operation>");
-  }
-  checkOperationAllowed(service, name);
   return {
-    ...base,
+    host,
     name,
-    resourceInPath: false,
-    resources: pickResources(service, Object.fromEntries(fields)),
+    unclear: !name && req.method === "POST" && url.pathname === "/",
+    resources,
     fields,
   };
 }

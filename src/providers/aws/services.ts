@@ -1,140 +1,140 @@
-import { LAMBDA_ROUTES, type RestRoute } from "./lambdaRoutes";
+// Any AWS service can be called. A request signed with role credentials carries a
+// session token, so only hosts AWS itself runs are accepted:
+// `<service>.<region>.amazonaws.com` (or `.api.aws`) with a single label in front of
+// the region. Hosts customers can get (execute-api, elb, bucket and lambda-url hosts)
+// always have more labels or another domain. The tables below are only for AWS hosts
+// that break that pattern or sign under another name; they come from botocore.
 
-// Which AWS hosts may be called, and how each one is signed and read.
-// Adding a service that uses an existing style takes one row here; see
-// docs/AWS.md. Never add a host whose name a customer can choose
-// (execute-api, elb, lambda-url, bucket hosts): role requests carry a session
-// token.
-
-export type AwsService = {
-  // `<host>.<region>.amazonaws.com`, or `<host>.amazonaws.com` when global.
-  host: string;
-  // Global services are signed for this region.
-  globalRegion?: string;
+export type AwsHost = {
+  // Host without region and domain, for example `lambda` or `api.ecr`.
+  service: string;
   signingName: string;
-  label: string;
-  // rest-json: the method and path name the operation (looked up in `routes`).
-  // s3: path-style REST. json: POST / with X-Amz-Target. form: POST / with
-  // Action= in a form body.
-  style: "rest-json" | "s3" | "json" | "form";
-  routes?: RestRoute[];
-  targetPrefix?: string;
-  // When set, everything else is refused.
-  onlyOperations?: string[];
-  blockedOperations?: string[];
-  // Body fields that name what the operation acts on.
-  resourceFields: string[];
+  region: string;
+  global: boolean;
 };
 
-export const AWS_SERVICES: AwsService[] = [
-  {
-    host: "lambda",
-    signingName: "lambda",
-    label: "Lambda",
-    style: "rest-json",
-    routes: LAMBDA_ROUTES,
-    resourceFields: [
-      "FunctionName",
-      "name",
-      "Name",
-      "imageIdentifier",
-      "imageVersion",
-      "baseImageArn",
-      "codeArtifact",
-      "Role",
-      "executionRoleArn",
-      "buildRoleArn",
-      "ingressNetworkConnectors",
-      "egressNetworkConnectors",
-      "Principal",
-    ],
-  },
-  {
-    host: "s3",
-    signingName: "s3",
-    label: "S3",
-    style: "s3",
-    resourceFields: [],
-  },
-  {
-    host: "logs",
-    signingName: "logs",
-    label: "CloudWatch Logs",
-    style: "json",
-    targetPrefix: "Logs_20140328",
-    resourceFields: [
-      "logGroupName",
-      "logGroupNames",
-      "logGroupIdentifier",
-      "logGroupIdentifiers",
-      "logGroupNamePrefix",
-      "logGroupNamePattern",
-      "logGroupArnList",
-      "logStreamName",
-      "logStreamNames",
-      "resourceArn",
-      "resourceIdentifier",
-      "queryId",
-      "policyName",
-      "filterName",
-      "destinationName",
-      "destinationArn",
-      "roleArn",
-    ],
-  },
-  {
-    host: "servicequotas",
-    signingName: "servicequotas",
-    label: "Service Quotas",
-    style: "json",
-    targetPrefix: "ServiceQuotasV20190624",
-    resourceFields: ["ServiceCode", "QuotaCode", "DesiredValue", "ResourceARN"],
-  },
-  {
-    host: "sts",
-    signingName: "sts",
-    label: "STS",
-    style: "form",
-    // Everything else on STS exists to hand out credentials.
-    onlyOperations: ["GetCallerIdentity"],
-    resourceFields: [],
-  },
-  {
-    host: "iam",
-    globalRegion: "us-east-1",
-    signingName: "iam",
-    label: "IAM",
-    style: "form",
-    // Calls that return, set or register a credential the caller could then
-    // use without the vault.
-    blockedOperations: [
-      "CreateAccessKey",
-      "CreateLoginProfile",
-      "UpdateLoginProfile",
-      "ChangePassword",
-      "CreateServiceSpecificCredential",
-      "ResetServiceSpecificCredential",
-      "CreateVirtualMFADevice",
-      "UploadSigningCertificate",
-      "UploadSSHPublicKey",
-      "AcceptDelegationRequest",
-      "SendDelegationToken",
-    ],
-    resourceFields: [
-      "UserName",
-      "RoleName",
-      "GroupName",
-      "InstanceProfileName",
-      "PolicyArn",
-      "PolicyName",
-      "Name",
-      "AccessKeyId",
-      "OpenIDConnectProviderArn",
-      "SAMLProviderArn",
-      "TemplateArn",
-    ],
-  },
-];
+// `<host>.amazonaws.com`, signed for us-east-1.
+const GLOBAL_SERVICES = new Set([
+  "budgets",
+  "cloudfront",
+  "iam",
+  "route53",
+  "savingsplans",
+  "sts",
+  "waf",
+]);
+
+// AWS hosts with more than one label in front of the region.
+const MULTI_LABEL_HOSTS: Record<string, string> = {
+  "a2i-runtime.sagemaker": "sagemaker",
+  "admin.wickr": "wickr",
+  "api.airflow": "airflow",
+  "api.detective": "detective",
+  "api.ecr": "ecr",
+  "api.ecr-public": "ecr-public",
+  "api.iotdeviceadvisor": "iotdeviceadvisor",
+  "api.iotmanagedintegrations": "iotmanagedintegrations",
+  "api.iotsitewise": "iotsitewise",
+  "api.iottwinmaker": "iottwinmaker",
+  "api.iotwireless": "iotwireless",
+  "api.mediatailor": "mediatailor",
+  "api.pricing": "pricing",
+  "api.sagemaker": "sagemaker",
+  "api.sustainability": "sustainability",
+  "api.tunneling.iot": "IoTSecuredTunneling",
+  "catalog.marketplace": "aws-marketplace",
+  "controlplane.payment-cryptography": "payment-cryptography",
+  "data-ats.iot": "iotdata",
+  "data.iotsitewise": "iotsitewise",
+  "data.iottwinmaker": "iottwinmaker",
+  "data.jobs.iot": "iot-jobs-data",
+  "data.mediastore": "mediastore",
+  "data.qapps": "qapps",
+  "dataplane.payment-cryptography": "payment-cryptography",
+  "edge.sagemaker": "sagemaker",
+  "entitlement.marketplace": "aws-marketplace",
+  "env.airflow": "airflow",
+  "featurestore-runtime.sagemaker": "sagemaker",
+  "ingest.timestream": "timestream",
+  "management.deadline": "deadline",
+  "maps.geo": "geo-maps",
+  "metering.marketplace": "aws-marketplace",
+  "gateway-runtime.sagemaker": "sagemaker",
+  "inferencerouter-runtime.sagemaker": "sagemaker",
+  "job-runtime.sagemaker": "sagemaker",
+  "training-session-runtime.sagemaker": "sagemaker",
+  "metrics.sagemaker": "sagemaker",
+  "models.lex": "lex",
+  "places.geo": "geo-places",
+  "query.timestream": "timestream",
+  "routes.geo": "geo-routes",
+  "runtime.lex": "lex",
+  "runtime.sagemaker": "sagemaker",
+  "scheduling.deadline": "deadline",
+  "sms-voice.pinpoint": "sms-voice",
+  "streams.dynamodb": "dynamodb",
+};
+
+// Single-label hosts that sign under a name other than the label.
+const SIGNING_NAMES: Record<string, string> = {
+  "account-access-runtime": "account-access",
+  "agent-registry-control": "agent-registry",
+  "agreement-marketplace": "aws-marketplace",
+  appconfigdata: "appconfig",
+  appstream2: "appstream",
+  "analytics-omics": "omics",
+  "bedrock-agent": "bedrock",
+  "bedrock-agent-runtime": "bedrock",
+  "bedrock-agentcore-control": "bedrock-agentcore",
+  "bedrock-data-automation": "bedrock",
+  "bedrock-data-automation-runtime": "bedrock",
+  "bedrock-runtime": "bedrock",
+  "cassandra-streams": "cassandra",
+  "cloudwatch-omni": "cloudwatch",
+  cloudhsmv2: "cloudhsm",
+  "contact-lens": "connect",
+  "control-storage-omics": "omics",
+  "credentialbroker-control": "credentialbroker",
+  "data-lakeformation": "lakeformation",
+  "data-servicediscovery": "servicediscovery",
+  "data-signer": "signer",
+  "deployment-marketplace": "aws-marketplace",
+  "discovery-marketplace": "aws-marketplace",
+  "elb-proxy": "elasticloadbalancing",
+  email: "ses",
+  eventsv2: "events",
+  forecastquery: "forecast",
+  "iam-toolbox": "iam",
+  "identity-chime": "chime",
+  ivsrealtime: "ivs",
+  "kinesis-queues": "kinesis",
+  "mail-manager": "ses",
+  "media-pipelines-chime": "chime",
+  "meetings-chime": "chime",
+  "memory-db": "memorydb",
+  "messaging-chime": "chime",
+  "migrationhub-config": "mgh",
+  "models-v2-lex": "lex",
+  oidc: "sso-oauth",
+  "partnercentral-analytics": "partnercentral",
+  "personalize-events": "personalize",
+  "personalize-runtime": "personalize",
+  pinpoint: "mobiletargeting",
+  "query-lakeformation": "lakeformation",
+  "reporting-marketplace": "aws-marketplace",
+  "runtime-medical-imaging": "medical-imaging",
+  "runtime-v2-lex": "lex",
+  "servicecatalog-appregistry": "servicecatalog",
+  "storage-omics": "omics",
+  "stream-logs": "logs",
+  "sync-states": "states",
+  "tags-omics": "omics",
+  "voice-chime": "chime",
+  "workflows-omics": "omics",
+};
+
+export const AWS_HOST_HELP =
+  "use an AWS service endpoint such as https://<service>.<region>.amazonaws.com (S3 path-style: https://s3.<region>.amazonaws.com/bucket/key)";
 
 // Regions of the standard partition (no China, GovCloud or isolated regions).
 export function isAwsRegion(region: string): boolean {
@@ -143,21 +143,33 @@ export function isAwsRegion(region: string): boolean {
   );
 }
 
-export function resolveAwsHost(
-  url: URL
-): { service: AwsService; region: string } | null {
-  // `host` includes a non-default port, which no row matches.
-  const m = url.host.match(/^([a-z0-9-]+)(?:\.([a-z0-9-]+))?\.amazonaws\.com$/);
-  const service = m && AWS_SERVICES.find((s) => s.host === m[1]);
-  if (!service) return null;
-  if (service.globalRegion) {
-    return m[2] ? null : { service, region: service.globalRegion };
+export function resolveAwsHost(url: URL): AwsHost | null {
+  // `host` includes a non-default port, which never matches.
+  const m = url.host.match(/^([a-z0-9.-]+)\.(amazonaws\.com|api\.aws)$/);
+  if (!m) return null;
+  if (GLOBAL_SERVICES.has(m[1]) && m[2] === "amazonaws.com") {
+    return {
+      service: m[1],
+      signingName: m[1],
+      region: "us-east-1",
+      global: true,
+    };
   }
-  return m[2] && isAwsRegion(m[2]) ? { service, region: m[2] } : null;
-}
+  const dot = m[1].lastIndexOf(".");
+  const service = m[1].slice(0, Math.max(dot, 0));
+  const region = m[1].slice(dot + 1);
+  if (!isAwsRegion(region)) return null;
 
-export function allowedAwsHosts(): string[] {
-  return AWS_SERVICES.map(
-    (s) => `${s.host}${s.globalRegion ? "" : ".<region>"}.amazonaws.com`
-  );
+  let signingName: string | undefined;
+  if (/^[a-z0-9-]+$/.test(service)) {
+    signingName = Object.hasOwn(SIGNING_NAMES, service)
+      ? SIGNING_NAMES[service]
+      : service;
+  } else if (Object.hasOwn(MULTI_LABEL_HOSTS, service)) {
+    signingName = MULTI_LABEL_HOSTS[service];
+  } else if (/^\d{12}\.s3-control$/.test(service)) {
+    signingName = "s3";
+  }
+  if (service === "s3-control") signingName = "s3";
+  return signingName ? { service, signingName, region, global: false } : null;
 }

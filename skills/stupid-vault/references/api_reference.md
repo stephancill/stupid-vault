@@ -32,7 +32,7 @@ Create request
     - `authorization` is always ignored; the broker injects an OAuth bearer token from the linked account
     - typical safe keys: `accept`, `content-type`, `if-match`, `if-none-match`
     - GitHub-specific: `x-github-api-version`
-    - AWS-specific: `x-amz-target`, `content-md5`, `range`, `x-amz-checksum-*` (other `x-amz-*` headers are refused; signing headers are dropped)
+    - AWS-specific: all `x-amz-*` headers, `range`, `content-md5` and S3 object headers (signing headers are dropped)
     - Broker-only (not forwarded upstream):
       - `x-pb-timezone`: rendering hint for human-readable approvals (e.g. `America/Los_Angeles`)
   - `body` (optional): request body
@@ -79,7 +79,7 @@ Execute (retrieve upstream bytes)
 Approvals
 
 - The user gets a push notification on their installed stupid vault app; the approval page requires their passkey to approve, and has a Deny button.
-- A user may approve an endpoint for 15/60 minutes. Requests from the same API key and IP to the same method + host + path are then created as `APPROVED` immediately. For AWS the window also matches the operation, and an operation the broker does not recognize can only be approved once.
+- A user may approve an endpoint for 15/60 minutes. Requests from the same API key and IP to the same method + host + path are then created as `APPROVED` immediately. For AWS the window also matches the operation, and a `POST /` that names no operation can only be approved once.
 - A user may also (advanced) approve all requests to a provider for 15/60 minutes. Requests from the same API key (from any IP) to any URL routed to that provider are then created as `APPROVED` immediately.
 
 Debug
@@ -149,13 +149,12 @@ Read
   - GitHub: `api.github.com`
   - Spotify: `api.spotify.com`
   - Cloudflare: `api.cloudflare.com/client/v4/*`
-  - AWS (`<region>` is a standard region such as `us-east-1`):
-    - `lambda.<region>.amazonaws.com`: REST JSON, `content-type: application/json`; MicroVMs under `/2025-09-09/`
-    - `s3.<region>.amazonaws.com`: path-style only (`/bucket/key`)
-    - `logs.<region>.amazonaws.com`: `POST /`, `content-type: application/x-amz-json-1.1`, `x-amz-target: Logs_20140328.<Operation>`
-    - `servicequotas.<region>.amazonaws.com`: the same with `ServiceQuotasV20190624.<Operation>`
-    - `sts.<region>.amazonaws.com`: `POST /`, form body, only `Action=GetCallerIdentity&Version=2011-06-15`
-    - `iam.amazonaws.com`: `POST /`, form body `Action=<Operation>&Version=2010-05-08&...`; operations that hand out credentials are blocked
+  - AWS, any service: `<service>.<region>.amazonaws.com` (or `.api.aws`), and global hosts such as `iam.amazonaws.com`
+    - Query services (IAM, EC2, STS): `POST /`, form body `Action=<Operation>&Version=...`
+    - JSON services (Logs, DynamoDB): `POST /`, `content-type: application/x-amz-json-1.1` (or `1.0`), `x-amz-target: <Service>.<Operation>`
+    - REST services (Lambda, EKS): method and path from the AWS API reference, `content-type: application/json`
+    - S3: path-style only (`s3.<region>.amazonaws.com/bucket/key`)
+    - Blocked: STS except `GetCallerIdentity`, and IAM calls that create access keys, passwords or service credentials
 
 Provider selection
 

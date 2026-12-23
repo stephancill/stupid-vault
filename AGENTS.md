@@ -92,7 +92,7 @@ Formatting/linting uses Biome.
 - `src/providers/<provider>/`:
   - `oauth.ts`: OAuth provider config
   - `proxy.ts`: proxy-provider implementation (host allowlist, token handling, interpretation)
-- `src/providers/aws/`: request rules (`operations.ts`), host table (`services.ts`), SigV4 and STS calls; `src/web/awsConnect.ts` is the connect form
+- `src/providers/aws/`: reading operations (`operations.ts`), host rules (`services.ts`), SigV4 and STS calls; `src/web/awsConnect.ts` is the connect form
 - `src/providers/imap/`: IMAP host auto-detection (connect flow)
 - `src/proxy/`:
   - `providerRegistry.ts`: routes URL host -> provider
@@ -165,10 +165,12 @@ Providers without a bearer token (AWS) use the optional hooks in
 
 AWS rules (see `docs/AWS.md`):
 
-- Hosts come from the table in `src/providers/aws/services.ts`. Never add a host whose
-  name a customer can choose.
-- `readAwsRequest` must refuse anything AWS could read differently from the approval
-  page, and operations that hand out credentials. It runs at creation and execution.
+- Keep it generic: any service and operation works, and the user's approval is the
+  control. Don't add per-service or per-operation code; `services.ts` only lists hosts
+  and signing names that break the usual pattern.
+- Never accept a host whose name a customer can choose.
+- `readAwsRequest` refuses only what AWS could read differently from the approval page,
+  and calls that hand out AWS credentials. It runs at creation and execution.
 - Role credentials stay in memory. Never put AWS response text from a failed signature
   or STS call in errors, rows or responses; it can repeat signing data.
 

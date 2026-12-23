@@ -7,13 +7,14 @@ each request after you approve it, so the secret key never leaves the broker.
 
 ## How a request runs
 
-1. **Create.** `src/providers/aws/operations.ts` works out which operation the
-   request runs and refuses it if the host isn't allowed, the operation is blocked
-   or AWS might read the request differently from the approval page.
+1. **Create.** `src/providers/aws/operations.ts` reads which operation the request
+   runs. It works for any service, because it follows how AWS protocols name
+   operations: `X-Amz-Target`, `Action=` in a form body, a
+   `/service/…/operation/…` path, or else the method and path.
 2. **Approve.** The page and the notification show the operation, service, region,
    account ID and main resource. The page also shows all forwarded headers and the
    decoded form fields. Deletes and IAM changes are marked.
-3. **Execute.** The rules run again. With a role, the broker calls `sts:AssumeRole`
+3. **Execute.** The checks run again. With a role, the broker calls `sts:AssumeRole`
    for this one request (900 seconds, session name `vault-<request id>`), then signs
    and sends it. Approval delay can't expire a signature, because signing is last.
 
@@ -58,12 +59,10 @@ The access key should be able to do nothing except assume one role.
    }
    ```
 
-5. Attach the permissions agents may use to the role. Keep them narrow: they are
-   the limit if you approve something by mistake. For testing Lambda MicroVMs that
-   means the Lambda MicroVM actions, `s3:PutObject` and `s3:GetObject` on one
-   bucket, `logs:FilterLogEvents`, `logs:DescribeLogGroups`,
-   `servicequotas:ListServiceQuotas`, and `iam:PassRole` limited to the specific
-   build and execution roles.
+5. Attach the permissions agents may use to the role. The role is the hard limit;
+   your approval decides within it. For control of the whole account attach
+   `AdministratorAccess`, or `PowerUserAccess` to leave out most IAM changes. For a
+   narrow use, attach only what it needs.
 6. Create an access key for the user. In the app, open **Accounts → aws → Connect**
    and enter the key, your default region, the role ARN and the external ID.
 
@@ -76,49 +75,42 @@ then delete the old one in AWS.
 
 ## What is allowed
 
-| Host | Service | Style |
-| --- | --- | --- |
-| `lambda.<region>.amazonaws.com` | Lambda, incl. MicroVMs (`/2025-09-09/`) | REST JSON |
-| `s3.<region>.amazonaws.com` | S3 | REST, path-style only |
-| `logs.<region>.amazonaws.com` | CloudWatch Logs | `X-Amz-Target: Logs_20140328.*` |
-| `servicequotas.<region>.amazonaws.com` | Service Quotas | `X-Amz-Target: ServiceQuotasV20190624.*` |
-| `sts.<region>.amazonaws.com` | STS, `GetCallerIdentity` only | Form body with `Action=` |
-| `iam.amazonaws.com` | IAM | Form body with `Action=` |
+Any AWS service and any operation, if the role permits it and you approve it. There is
+no list of services or operations to extend.
 
-Regions are those of the standard partition. China, GovCloud and multipart uploads
-are not supported.
+**Hosts.** `https://<service>.<region>.amazonaws.com` (or `.api.aws`) for any service in
+the standard partition, plus global services such as `iam.amazonaws.com` and
+`route53.amazonaws.com`. S3 is path-style only, so the bucket shows in the path. Hosts
+that customers can get (`execute-api`, `elb`, `compute`, `lambda-url`, bucket hosts)
+have a different shape and are rejected: a role request carries a session token, which
+must only go to AWS.
 
-**Blocked operations.** Calls that return, set or register credentials would bypass
-the vault, so they are refused before you are asked: everything on STS except
-`GetCallerIdentity`, S3 `CreateSession`, and on IAM `CreateAccessKey`,
-`CreateLoginProfile`, `UpdateLoginProfile`, `ChangePassword`,
-`CreateServiceSpecificCredential`, `ResetServiceSpecificCredential`,
-`CreateVirtualMFADevice`, `UploadSigningCertificate`, `UploadSSHPublicKey`,
-`AcceptDelegationRequest` and `SendDelegationToken`.
+**Blocked operations.** Only calls that hand out AWS credentials, which would work
+without the vault: everything on STS except `GetCallerIdentity`, and on IAM
+`CreateAccessKey`, `CreateLoginProfile`, `UpdateLoginProfile`,
+`CreateServiceSpecificCredential` and `ResetServiceSpecificCredential`.
 
-**Headers.** `accept`, `content-type`, `if-match`, `if-none-match`, `x-amz-target`,
-`content-md5`, `range` and the `x-amz-checksum-*` headers are signed and forwarded.
-Signing headers from the caller are dropped. Any other `x-amz-*` header is refused,
-because dropping it silently would change the request (without `x-amz-copy-source`,
-a copy becomes an empty upload).
+**Refused requests.** Only those AWS could read differently from the approval page:
+repeated form fields or JSON keys, two operation names, `Action` in the query.
 
-**Approval windows.** A window covers one operation: method + host + path +
-operation, stored in `approval_windows.upstream_path` as `<path>#<operation>`. For
-services that send everything to `POST /`, it covers that operation with any
-parameters, on any resource in the region. An operation the broker doesn't recognize
-can only be approved once, and a provider-wide window doesn't cover it.
+**Headers.** All `x-amz-*` and `x-amzn-*` headers and the usual S3 object headers are
+forwarded, signed and shown on the approval page. Signing headers from the caller are
+dropped, because the broker sets them.
+
+**Approval windows.** A window covers one operation, stored in
+`approval_windows.upstream_path` as `<path>#<operation>`. For REST services that is the
+method and path, and for writes also which query parameters and `x-amz-*` headers are
+present, since those can select another operation (S3 `?policy`). A `POST /` that names
+no operation can only be approved once. The provider-wide window under **Advanced**
+approves everything else for 15 or 60 minutes, for an agent you trust with a longer task.
 
 ## Threat model
 
-- **A malicious or confused agent** can only ask. Requests that could mean two things
-  are refused: repeated form fields or JSON keys, operations in the query, signing
-  parameters, encoded slashes in S3 keys, other charsets. Invisible and
-  bidirectional characters in names are escaped on the page.
+- **A malicious or confused agent** can only ask. The page shows what AWS will run;
+  invisible and bidirectional characters in names are escaped.
 - **A database leak** exposes no keys: the credential is encrypted to your passkey
   key. Role credentials exist only in memory during an execution.
-- **Look-alike hosts.** `execute-api`, `elb`, `compute`, `lambda-url` and bucket hosts
-  can belong to anyone, and a role request carries a session token. Only the hosts in
-  the table are signed.
+- **Look-alike hosts** never get a signed request (see Hosts above).
 - **Signature errors.** AWS explains a bad signature by repeating the canonical
   request, session token included. The broker withholds such responses
   (`upstream_response_withheld`) and reports only the error code of its own STS calls.
@@ -126,31 +118,23 @@ can only be approved once, and a provider-wide window doesn't cover it.
 What approvals can't prevent:
 
 - **IAM changes** can grant access that outlives the approval (a role trust policy, an
-  identity provider, a policy on another user). Read them carefully, avoid windows
-  for them, and leave IAM write actions out of the role unless you need them.
+  identity provider, a policy on another user). They are marked on the approval page.
 - **Code you let the agent run** has the permissions of its execution role, and can
   read that role's credentials. Limit `iam:PassRole` to specific roles.
-- **MicroVM tokens.** `CreateMicrovmAuthToken` and `CreateMicrovmShellAuthToken` are
-  allowed, since testing a MicroVM needs them. Their tokens work without the vault
-  until they expire. The approval page says so.
+- **Other tokens.** Some operations return tokens that work without the vault until they
+  expire, such as ECR logins, S3 `CreateSession` or MicroVM access tokens. The approval page says so when the
+  operation's name suggests it.
 - **Data in responses** goes to the agent, for example environment variables from
   `GetFunction`.
 
-## Adding a service
+## When a service doesn't work
 
-1. Add a row to `AWS_SERVICES` in `src/providers/aws/services.ts`: host, signing
-   name, label, style, and `targetPrefix` for the JSON style. The style, signing name
-   and target prefix are in botocore's `service-2.json` (`protocol`, `signingName` or
-   `endpointPrefix`, `targetPrefix`).
-2. List the body fields that name its resources in `resourceFields`; the approval page
-   shows them.
-3. For a REST JSON service, add its routes, like `lambdaRoutes.ts`.
-4. Look for operations that return credentials (`sts`-like calls, passwords, tokens)
-   and put them in `blockedOperations`.
-5. Add the host to the tests in `tests/aws_provider.test.ts` and to the tables here and
-   in `skills/stupid-vault/`.
-
-Never add a host whose name a customer can choose.
+New services normally need no change. If AWS answers that the credential should be
+scoped to another service, the host signs under a different name: add it to
+`SIGNING_NAMES` in `src/providers/aws/services.ts`. An AWS host with more than one label
+before the region goes in `MULTI_LABEL_HOSTS`. Never add a host whose name a customer can
+choose. Both names are in botocore (`signingName`, `endpointPrefix`). Not supported:
+SigV4a (multi-region access points), S3 multipart uploads, China and GovCloud.
 
 Signatures are tested against vectors from botocore; regenerate them with
 `tests/fixtures/generate_aws_sigv4.py`.

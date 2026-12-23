@@ -13,9 +13,6 @@ export type ProxyUpstreamRequest = {
   url: URL;
   headers: Record<string, string>;
   bodyBytes: Uint8Array | null;
-  // Lowercase names of caller headers that are not forwarded. Only known when
-  // the request is created.
-  droppedHeaders?: string[];
 };
 
 // What an endpoint approval window covers when method + host + path is too
@@ -49,6 +46,9 @@ export type ProxyProvider = {
   // Provider-specific header keys allowed to be forwarded to upstream.
   // (Common headers are handled in the proxy layer.)
   extraAllowedRequestHeaders: Set<string>;
+
+  // For provider headers that follow a pattern instead of a list.
+  allowsRequestHeader?(name: string): boolean;
 
   // Transform the stored credential from `linked_accounts` into an upstream
   // Authorization header value.

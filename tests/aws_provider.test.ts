@@ -13,8 +13,8 @@ import { createConnectState } from "../src/connect/state";
 import { db } from "../src/db/client";
 import { migrate } from "../src/db/migrate";
 import { configureEnv, type Env, env } from "../src/env";
-import { readAwsRequest } from "../src/providers/aws/operations";
 import { awsProxyProvider } from "../src/providers/aws/proxy";
+import { resolveAwsHost } from "../src/providers/aws/services";
 import { signV4 } from "../src/providers/aws/sigv4";
 import { interpretProxyRequest } from "../src/proxy/interpret";
 import { getProxyProviderForUrl } from "../src/proxy/providerRegistry";
@@ -225,26 +225,37 @@ describe("AWS hosts", () => {
     ).allowed;
 
   test.each([
-    "lambda.us-east-1.amazonaws.com",
-    "s3.ap-southeast-7.amazonaws.com",
-    "logs.eu-central-1.amazonaws.com",
-    "servicequotas.us-west-2.amazonaws.com",
-    "sts.mx-central-1.amazonaws.com",
-    "iam.amazonaws.com",
-  ])("allows %s", async (host) => {
+    ["lambda.us-east-1.amazonaws.com", "lambda"],
+    ["s3.ap-southeast-7.amazonaws.com", "s3"],
+    ["ec2.us-east-1.amazonaws.com", "ec2"],
+    ["dynamodb.eu-central-1.amazonaws.com", "dynamodb"],
+    ["some-future-service.us-west-2.amazonaws.com", "some-future-service"],
+    ["dsql.us-west-2.api.aws", "dsql"],
+    ["bedrock-runtime.us-west-2.amazonaws.com", "bedrock"],
+    ["api.ecr.us-west-2.amazonaws.com", "ecr"],
+    ["123456789012.s3-control.us-west-2.amazonaws.com", "s3"],
+    ["iam.amazonaws.com", "iam"],
+    ["route53.amazonaws.com", "route53"],
+  ])("allows %s, signed as %s", async (host, signingName) => {
     expect(await allowed(host)).toBe(true);
+    expect(resolveAwsHost(new URL(`https://${host}/`))?.signingName).toBe(
+      signingName
+    );
   });
 
+  // Names customers can choose or be given, and other partitions.
   test.each([
     "abc123.execute-api.us-east-1.amazonaws.com",
+    "abc123.execute-api.us-east-1.api.aws",
     "my-lb.us-east-1.elb.amazonaws.com",
     "ec2-1-2-3-4.compute-1.amazonaws.com",
+    "ec2-1-2-3-4.us-west-2.compute.amazonaws.com",
     "abc.lambda-url.us-east-1.on.aws",
     "my-bucket.s3.us-east-1.amazonaws.com",
-    "s3.amazonaws.com",
-    "sts.amazonaws.com",
-    "iam.us-east-1.amazonaws.com",
-    "ec2.us-east-1.amazonaws.com",
+    "api.s3.us-east-1.amazonaws.com",
+    "my-bucket.s3.amazonaws.com",
+    "constructor.amazonaws.com",
+    "constructor.x.us-east-1.amazonaws.com",
     "lambda.us-gov-west-1.amazonaws.com",
     "lambda.cn-north-1.amazonaws.com",
     "lambda.evil.amazonaws.com",
@@ -273,14 +284,12 @@ describe("AWS request rules", () => {
     method?: string;
     headers?: Record<string, string>;
     body?: string;
-    droppedHeaders?: string[];
   }) {
     return awsProxyProvider.checkRequest?.({
       method: params.method ?? "GET",
       url: new URL(params.url),
       headers: params.headers ?? {},
       bodyBytes: params.body ? new TextEncoder().encode(params.body) : null,
-      droppedHeaders: params.droppedHeaders,
     });
   }
   const form = (host: string, body: string, url = `https://${host}/`) =>
@@ -318,17 +327,25 @@ describe("AWS request rules", () => {
     "UpdateLoginProfile",
     "CreateServiceSpecificCredential",
     "ResetServiceSpecificCredential",
-    "UploadSigningCertificate",
   ])("blocks IAM %s", (action) => {
     expect(form("iam.amazonaws.com", `Action=${action}&UserName=x`)).toContain(
       "blocked"
     );
   });
 
-  test("blocks S3 CreateSession", () => {
-    expect(
-      check({ url: "https://s3.us-east-1.amazonaws.com/my-bucket?session" })
-    ).toContain("blocked");
+  test("the blocks can't be avoided with another protocol", () => {
+    const cbor = (service: string, op: string, target?: string) =>
+      check({
+        url: `https://${service}/service/X/operation/${op}`,
+        method: "POST",
+        headers: target ? { "x-amz-target": target } : {},
+      });
+    expect(cbor("iam.amazonaws.com", "CreateAccessKey")).toContain("blocked");
+    expect(cbor(STS, "AssumeRole")).toContain("blocked");
+    expect(cbor("iam.amazonaws.com", "GetUser", "X.CreateAccessKey")).toContain(
+      "more than one operation"
+    );
+    expect(form("iam.amazonaws.com", "UserName=x")).toContain("need Action");
   });
 
   test("refuses ambiguous form bodies", () => {
@@ -343,18 +360,13 @@ describe("AWS request rules", () => {
       "percent-encode"
     );
     expect(form(iam, "?Action=ListUsers")).toContain("percent-encode");
-    expect(form(iam, "UserName=x")).toContain("exactly one Action");
     expect(
       form(iam, "Action=ListUsers", `https://${iam}/?Action=CreateUser`)
-    ).toContain("without a query");
+    ).toContain("not the query");
   });
 
-  test("refuses ambiguous JSON calls", () => {
-    expect(logs("Logs_20150101.FilterLogEvents")).toContain("x-amz-target");
-    expect(logs("Logs_20140328.A.B")).toContain("x-amz-target");
-    expect(logs("Logs_20140328.X", "{}", "text/plain")).toContain(
-      "content-type"
-    );
+  test("refuses JSON calls the page would show wrongly", () => {
+    expect(logs("FilterLogEvents")).toContain("x-amz-target");
     expect(
       logs("Logs_20140328.X", "{}", `${JSON11}; charset=utf-16`)
     ).toContain("charset");
@@ -367,56 +379,32 @@ describe("AWS request rules", () => {
     expect(
       logs("Logs_20140328.X", '{"a":[{"k":":{"},{"k":"\\"k\\":"}],"b":"a"}')
     ).toBeNull();
-    expect(
-      check({
-        url: `${LAMBDA}/2015-03-31/functions`,
-        headers: { "x-amz-target": "Logs_20140328.X" },
-      })
-    ).toContain("not used");
   });
 
-  test("refuses signing parameters and unsupported x-amz headers", () => {
+  test("refuses signing parameters in the query", () => {
     expect(
       check({ url: `${LAMBDA}/2015-03-31/functions?X-Amz-Signature=abc` })
     ).toContain("signing parameters");
-    expect(
-      check({
-        url: "https://s3.us-east-1.amazonaws.com/b-1/k",
-        method: "PUT",
-        droppedHeaders: ["x-amz-copy-source"],
-      })
-    ).toContain("x-amz-copy-source");
-    expect(
-      check({
-        url: `${LAMBDA}/2015-03-31/functions`,
-        droppedHeaders: ["authorization", "x-amz-date", "x-amz-security-token"],
-      })
-    ).toBeNull();
   });
 
-  test("S3 must be path-style with plain slashes", () => {
-    const s3 = "https://s3.us-east-1.amazonaws.com";
-    expect(check({ url: `${s3}/my-bucket%2Fkey` })).toContain("%2F");
-    expect(check({ url: `${s3}//key` })).toContain("path-style");
-    expect(check({ url: `${s3}/Bad_Bucket/key` })).toContain("path-style");
-  });
-
-  test("S3 operations come from the sub-resource; unknown ones stay unknown", () => {
-    const op = (method: string, path: string) =>
-      readAwsRequest({
+  test("REST windows tell apart writes that parameters turn into others", () => {
+    const key = (
+      method: string,
+      path: string,
+      headers: Record<string, string> = {}
+    ) =>
+      awsProxyProvider.approvalScope?.({
         method,
         url: new URL(`https://s3.us-east-1.amazonaws.com${path}`),
-        headers: {},
+        headers,
         bodyBytes: null,
-      }).name;
-    expect(op("GET", "/")).toBe("ListBuckets");
-    expect(op("GET", "/my-bucket?list-type=2&prefix=a")).toBe("ListObjectsV2");
-    expect(op("DELETE", "/my-bucket?prefix=a")).toBe("DeleteBucket");
-    expect(op("DELETE", "/my-bucket?policy")).toBe("DeleteBucketPolicy");
-    expect(op("PUT", "/my-bucket/k?acl")).toBe("PutObjectAcl");
-    expect(op("PUT", "/my-bucket/k?partNumber=1&uploadId=x")).toBeNull();
-    expect(op("PUT", "/my-bucket?policy&acl")).toBeNull();
-    expect(op("GET", "/my-bucket?constructor")).toBeNull();
+      })?.key;
+    expect(key("DELETE", "/b-1")).not.toBe(key("DELETE", "/b-1?policy="));
+    expect(key("PUT", "/b-1/k")).not.toBe(
+      key("PUT", "/b-1/k", { "x-amz-copy-source": "/x/y" })
+    );
+    // Reading the next page needs no new approval.
+    expect(key("GET", "/b-1")).toBe(key("GET", "/b-1?continuation-token=x"));
   });
 });
 
@@ -443,7 +431,9 @@ describe("AWS approval text", () => {
       { "content-type": "application/json" },
       '{"imageIdentifier":"img-1","executionRoleArn":"arn:aws:iam::1:role/x"}'
     );
-    expect(run.summary).toBe("Lambda: RunMicrovm in us-east-1");
+    expect(run.summary).toBe(
+      "AWS lambda: POST /2025-09-09/microvms in us-east-1"
+    );
     expect(run.details).toContain("AWS account: 123456789012");
     expect(run.details).toContain("imageIdentifier: img-1");
     expect(run.notificationLines?.[0]).toBe(
@@ -468,12 +458,12 @@ describe("AWS approval text", () => {
         },
         '{"logGroupName":"/a"}'
       ).summary
-    ).toBe("CloudWatch Logs: FilterLogEvents in us-east-1");
+    ).toBe("AWS logs: FilterLogEvents in us-east-1");
   });
 
   test("marks deletes and IAM changes, and shows decoded form fields", () => {
     expect(show("DELETE", `${LAMBDA}/2015-03-31/functions/my-fn`).summary).toBe(
-      "⚠️ DELETE: Lambda: DeleteFunction in us-east-1"
+      "⚠️ DELETE: AWS lambda: DELETE /2015-03-31/functions/my-fn in us-east-1"
     );
     const iam = show(
       "POST",
@@ -481,7 +471,7 @@ describe("AWS approval text", () => {
       { "content-type": FORM },
       "Action=DetachRolePolicy&RoleName=r&PolicyArn=arn%3Aaws%3Aiam%3A%3Aaws%3Apolicy%2FX"
     );
-    expect(iam.summary).toBe("⚠️ IAM CHANGE, DELETE: IAM: DetachRolePolicy");
+    expect(iam.summary).toBe("⚠️ IAM CHANGE, DELETE: AWS iam: DetachRolePolicy");
     expect(iam.details).toContain("field PolicyArn: arn:aws:iam::aws:policy/X");
     expect(
       show(
@@ -490,17 +480,50 @@ describe("AWS approval text", () => {
         { "content-type": FORM },
         "Action=ListRoles"
       ).summary
-    ).toBe("IAM: ListRoles");
+    ).toBe("AWS iam: ListRoles");
   });
 
-  test("shows unknown operations raw and escapes misleading characters", () => {
-    expect(show("DELETE", `${LAMBDA}/2099-01-01/things/x?y=1`).summary).toBe(
-      "⚠️ DELETE: Lambda: unrecognized request DELETE /2099-01-01/things/x?y=1"
+  test("reads services it has no code for", () => {
+    const ec2 = show(
+      "POST",
+      "https://ec2.us-east-1.amazonaws.com/",
+      { "content-type": FORM },
+      "Action=TerminateInstances&InstanceId.1=i-1&InstanceId.2=i-2&Version=2016-11-15"
     );
+    expect(ec2.summary).toBe(
+      "⚠️ DELETE: AWS ec2: TerminateInstances in us-east-1"
+    );
+    expect(ec2.notificationLines).toContain("InstanceId.2: i-2");
+    const ecr = show(
+      "POST",
+      "https://api.ecr.us-east-1.amazonaws.com/",
+      {
+        "content-type": JSON11,
+        "x-amz-target":
+          "AmazonEC2ContainerRegistry_V20150921.GetAuthorizationToken",
+      },
+      "{}"
+    );
+    expect(ecr.summary).toBe("AWS api.ecr: GetAuthorizationToken in us-east-1");
+    expect(ecr.details.join()).toContain("without the vault");
     expect(
-      show("GET", "https://s3.us-east-1.amazonaws.com/my-bucket/a%E2%80%AEb")
-        .summary
-    ).toBe("S3: download my-bucket/a\\u{202e}b");
+      show(
+        "POST",
+        `${LAMBDA}/2025-09-09/microvms/arn%3Aaws%3Ax/shell-auth-token`
+      ).summary
+    ).toBe(
+      "AWS lambda: POST /2025-09-09/microvms/arn:aws:x/shell-auth-token in us-east-1"
+    );
+  });
+
+  test("says copy, not upload, and escapes misleading characters", () => {
+    const s3 = "https://s3.us-east-1.amazonaws.com/my-bucket";
+    const copy = show("PUT", `${s3}/k`, { "x-amz-copy-source": "/other/k" });
+    expect(copy.summary).toBe("AWS s3: PUT /my-bucket/k in us-east-1");
+    expect(copy.details).toContain("header x-amz-copy-source: /other/k");
+    expect(show("GET", `${s3}/a%E2%80%AEb`).summary).toBe(
+      "S3: download my-bucket/a\\u{202e}b"
+    );
   });
 });
 
@@ -576,7 +599,7 @@ describe("connecting AWS", () => {
 });
 
 describe("AWS through the proxy", () => {
-  test("signs what was approved, without caller signing headers", async () => {
+  test("signs and sends x-amz-* parameters but no caller signing headers", async () => {
     await linkedUser();
     respond = () =>
       new Response('{"items":[]}', {
@@ -594,6 +617,7 @@ describe("AWS through the proxy", () => {
         "X-Amz-Security-Token": "evil",
         "X-Amz-Content-Sha256": "evil",
         accept: "application/json",
+        "X-Amz-Invocation-Type": "Event",
       },
     });
     expect(req.json.status).toBe("PENDING_APPROVAL");
@@ -615,12 +639,16 @@ describe("AWS through the proxy", () => {
       "accept",
       "authorization",
       "x-amz-date",
+      "x-amz-invocation-type",
     ]);
     const d = sent.headers["x-amz-date"];
     const expected = await signV4({
       method: "GET",
       url: new URL(sent.url),
-      headers: { accept: "application/json" },
+      headers: {
+        accept: "application/json",
+        "x-amz-invocation-type": "Event",
+      },
       bodyBytes: null,
       service: "lambda",
       region: "us-east-1",
@@ -668,7 +696,7 @@ describe("AWS through the proxy", () => {
     );
     const page = await flow.getPage(`/approve/proxy/${first.id}`);
     expect(page.html).toContain(
-      "Approve CloudWatch Logs: FilterLogEvents in us-east-1, with any parameters and on any resource for 15 minutes"
+      "Approve AWS logs: FilterLogEvents in us-east-1, with any parameters and on any resource for 15 minutes"
     );
     expect(page.html).toContain("AWS account: 123456789012");
     const approved = await flow.approve(first.id, {
@@ -708,7 +736,7 @@ describe("AWS through the proxy", () => {
     expect(reuse.json.status).toBe("PENDING_APPROVAL");
   });
 
-  test("an unknown operation can only be approved once", async () => {
+  test("a request that names no operation can only be approved once", async () => {
     await linkedUser();
     const known = await create(logsRequest("FilterLogEvents"));
     await flow.approve(known.id, {
@@ -722,7 +750,10 @@ describe("AWS through the proxy", () => {
 
     // Not even the provider-wide window covers it.
     const unknown = await create({
-      upstream_url: `${LAMBDA}/2099-01-01/things`,
+      upstream_url: LOGS,
+      method: "POST",
+      headers: { "content-type": JSON11 },
+      body: {},
     });
     expect(unknown.json.status).toBe("PENDING_APPROVAL");
     const { html } = await flow.getPage(`/approve/proxy/${unknown.id}`);
@@ -745,11 +776,6 @@ describe("AWS through the proxy", () => {
       formRequest("iam.amazonaws.com", "Action=CreateAccessKey"),
       formRequest("sts.us-east-1.amazonaws.com", "Action=AssumeRole"),
       formRequest("iam.amazonaws.com", "Action=ListUsers&Action=CreateUser"),
-      {
-        upstream_url: "https://s3.us-east-1.amazonaws.com/my-bucket/k",
-        method: "PUT",
-        headers: { "x-amz-copy-source": "/other/secret" },
-      },
     ]) {
       const res = await create(body);
       expect(res.status).toBe(400);

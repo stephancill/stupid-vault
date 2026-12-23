@@ -13,7 +13,7 @@ Passkey-controlled permissions gate + proxy API for third-party providers, with 
 - GitHub
 - Spotify
 - Cloudflare
-- AWS: Lambda (incl. MicroVMs), S3, CloudWatch Logs, Service Quotas, STS and IAM; the broker signs each approved request, so the secret key never leaves it (`docs/AWS.md`)
+- AWS: any service; the broker signs each approved request, so the secret key never leaves it (`docs/AWS.md`)
 - Generic IMAP email (read-only, via `/v1/email`)
 - Apple release signing: GitHub Actions runs sign and upload TestFlight builds, or sign macOS apps with Developer ID and notarize them (`tools/vault-codesign`), through `/v1/release`, authenticated with GitHub OIDC, while the keys stay in the broker (`docs/APPLE_RELEASE_SESSIONS.md`)
 
@@ -143,7 +143,7 @@ Upstream constraints
 
 - https only
 - allowed hosts are provider-defined
-- methods: `GET`, `POST`, `PUT`, `PATCH`, `DELETE`
+- methods: `GET`, `POST`, `PUT`, `PATCH`, `DELETE` (and `HEAD` for AWS)
 - response size cap: 1 MiB
 - request body cap: 256 KiB
 - request bodies are stored as bytes and interpreted based on `content-type`

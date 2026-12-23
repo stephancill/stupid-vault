@@ -523,7 +523,7 @@ function renderOptionsHtml(target: ApprovalTarget): string {
   if (target.kind === "proxy") {
     const once = `<label><input type="radio" name="opt" value="once" checked /> Approve once</label>`;
     if (target.approvalScope === null) {
-      return `${once}<p class="note">The vault does not recognize this operation, so it can only be approved once.</p>`;
+      return `${once}<p class="note">This request doesn't name its operation, so it can only be approved once.</p>`;
     }
     const endpoint = target.approvalScope
       ? escapeHtml(target.approvalScope.label)

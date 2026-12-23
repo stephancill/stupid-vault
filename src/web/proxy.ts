@@ -44,7 +44,7 @@ const CreateProxyRequestSchema = z.object({
 });
 
 function normalizeHeaders(
-  providerExtraAllowed: Set<string>,
+  provider: ProxyProvider,
   headers: Record<string, string> | undefined
 ): Record<string, string> {
   const out: Record<string, string> = {};
@@ -63,7 +63,8 @@ function normalizeHeaders(
       k !== "content-type" &&
       k !== "if-match" &&
       k !== "if-none-match" &&
-      !providerExtraAllowed.has(k)
+      !provider.extraAllowedRequestHeaders.has(k) &&
+      !provider.allowsRequestHeader?.(k)
     ) {
       continue;
     }
@@ -765,10 +766,7 @@ proxyRouter.post("/request", requireApiKey, async (c) => {
 
   const requesterIp = getRequesterIp(c);
 
-  const normalizedHeaders = normalizeHeaders(
-    provider.extraAllowedRequestHeaders,
-    headers
-  );
+  const normalizedHeaders = normalizeHeaders(provider, headers);
   let bodyBase64: string | undefined;
   let impliedContentType: string | undefined;
   try {
@@ -796,9 +794,6 @@ proxyRouter.post("/request", requireApiKey, async (c) => {
     bodyBytes: bodyBase64
       ? new Uint8Array(Buffer.from(bodyBase64, "base64"))
       : null,
-    droppedHeaders: Object.keys(headers ?? {})
-      .map((k) => k.trim().toLowerCase())
-      .filter((k) => !Object.hasOwn(normalizedHeaders, k)),
   };
   const refused = provider.checkRequest?.(upstreamRequest);
   if (refused) {
