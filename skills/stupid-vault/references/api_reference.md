@@ -32,11 +32,12 @@ Create request
     - `authorization` is always ignored; the broker injects an OAuth bearer token from the linked account
     - typical safe keys: `accept`, `content-type`, `if-match`, `if-none-match`
     - GitHub-specific: `x-github-api-version`
+    - AWS-specific: all `x-amz-*` headers, `range`, `content-md5` and S3 object headers (signing headers are dropped)
     - Broker-only (not forwarded upstream):
       - `x-pb-timezone`: rendering hint for human-readable approvals (e.g. `America/Los_Angeles`)
   - `body` (optional): request body
     - interpretability comes from `headers.content-type`
-    - JSON (`application/json` or `+json`): `body` can be an object/array OR a JSON string
+    - JSON (`application/json`, `+json` or `application/x-amz-json-1.0`/`-1.1`): `body` can be an object/array OR a JSON string
     - Text (`text/*`, `application/x-www-form-urlencoded`, XML): `body` must be a string
     - Other content types (binary): `body` must be a base64 string representing raw bytes
   - `consent_hint` (optional): short explanation for the user
@@ -70,13 +71,15 @@ Execute (retrieve upstream bytes)
   - Mirrors the upstream HTTP status code (e.g. upstream 201 -> broker 201; upstream 422 -> broker 422).
   - Sets `Content-Type` to the upstream `content-type` when present.
   - Adds `X-Proxy-Request-Id: <id>`.
+  - For AWS, also returns `x-amzn-requestid`, `x-amz-request-id`, `x-amzn-errortype` and `etag`, and returns redirects instead of following them.
+  - `502 {error: "upstream_response_withheld", upstream_http_status}`: AWS rejected the broker's signature and its response could repeat signing data. Create a new request; if it happens again, tell the user.
   - If the broker rejects execution (not approved/expired/forbidden/etc.), it returns JSON `{error: ...}`.
   - `409 {error: "credential_unavailable", code: "NO_GRANT" | "GRANT_EXPIRED" | "DECRYPT_FAILED"}` means the passkey approval did not release a usable key for the linked credential; create a new request and have the user approve again.
 
 Approvals
 
 - The user gets a push notification on their installed stupid vault app; the approval page requires their passkey to approve, and has a Deny button.
-- A user may approve an endpoint for 15/60 minutes. Requests from the same API key and IP to the same method + host + path are then created as `APPROVED` immediately.
+- A user may approve an endpoint for 15/60 minutes. Requests from the same API key and IP to the same method + host + path are then created as `APPROVED` immediately. For AWS the window also matches the operation, and a `POST /` that names no operation can only be approved once.
 - A user may also (advanced) approve all requests to a provider for 15/60 minutes. Requests from the same API key (from any IP) to any URL routed to that provider are then created as `APPROVED` immediately.
 
 Debug
@@ -93,6 +96,7 @@ Connected services
     - `status`
     - other non-secret metadata
     - for Cloudflare, the broker may include non-secret account IDs/names to help agents form Wrangler-compatible requests
+    - for AWS, the broker includes `aws` metadata (`accountId`, `arn`, `region`)
     - for IMAP email, the broker may include non-secret `imap` metadata (host, port, email) to help agents address operations
 
 ## Read-only Email (`/v1/email`)
@@ -145,6 +149,12 @@ Read
   - GitHub: `api.github.com`
   - Spotify: `api.spotify.com`
   - Cloudflare: `api.cloudflare.com/client/v4/*`
+  - AWS, any service: `<service>.<region>.amazonaws.com` (or `.api.aws`), and global hosts such as `iam.amazonaws.com`
+    - Query services (IAM, EC2, STS): `POST /`, form body `Action=<Operation>&Version=...`
+    - JSON services (Logs, DynamoDB): `POST /`, `content-type: application/x-amz-json-1.1` (or `1.0`), `x-amz-target: <Service>.<Operation>`
+    - REST services (Lambda, EKS): method and path from the AWS API reference, `content-type: application/json`
+    - S3: path-style only (`s3.<region>.amazonaws.com/bucket/key`)
+    - Blocked: STS except `GetCallerIdentity`, and IAM calls that create access keys, passwords or service credentials
 
 Provider selection
 
@@ -232,6 +242,7 @@ Avoid:
 
 These errors are returned as JSON from the broker (not upstream bytes).
 
+- `400 {"error":"invalid_request","message":"..."}`: the request is blocked or ambiguous; the message says what to change
 - `403 {"error":"forbidden"}`: wrong API key or request not accessible to this key
 - `403 {"error":"denied"}`: user denied the request in the app
 - `408 {"error":"approval_expired"}`: approval TTL elapsed

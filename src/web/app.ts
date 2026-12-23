@@ -949,8 +949,10 @@ function describeMetadata(metadataJson: string | null): string {
     const m = JSON.parse(metadataJson) as {
       imap?: { email?: string; host?: string };
       cloudflare_accounts?: Array<{ id: string; name?: string }>;
+      aws?: { accountId: string; arn: string; region: string };
     };
     if (m.imap?.email) return `${m.imap.email} (${m.imap.host ?? "?"})`;
+    if (m.aws) return `${m.aws.arn} (${m.aws.region})`;
     if (m.cloudflare_accounts?.length) {
       return m.cloudflare_accounts.map((a) => a.name ?? a.id).join(", ");
     }

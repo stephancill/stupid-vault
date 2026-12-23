@@ -11,6 +11,7 @@ import {
   deleteGrant,
   type GrantTargetKind,
   getActiveLinkedAccount,
+  getLinkedAccountMetadata,
   type LinkedAccountRow,
 } from "../credentials/store";
 import { fromBase64Url, toBase64Url } from "../crypto/bytes";
@@ -29,8 +30,13 @@ import {
   APPROVAL_WINDOW_SCOPES,
   createApprovalWindow,
 } from "../proxy/approvalWindows";
+import type { ApprovalScope, ProxyProvider } from "../proxy/provider";
 import { getProxyProviderForUrl } from "../proxy/providerRegistry";
-import { summarizeStoredProxyRequest, truncate } from "../proxy/summary";
+import {
+  storedUpstreamRequest,
+  summarizeStoredProxyRequest,
+  truncate,
+} from "../proxy/summary";
 import {
   activateReleasePolicy,
   DEVELOPER_ID_MAX_SIGNATURES,
@@ -118,6 +124,9 @@ type ApprovalTarget = {
   operation?: string;
   upstreamUrl?: string;
   method?: string;
+  // Proxy only. Undefined: endpoint windows cover method + host + path. Null:
+  // the operation is unknown, so only "once" is offered.
+  approvalScope?: ApprovalScope | null;
 };
 
 async function loadTarget(
@@ -148,13 +157,27 @@ async function loadTarget(
     } | null;
     if (!row) return null;
 
-    const summary = summarizeStoredProxyRequest(row);
-    let providerId: string | null = null;
+    let provider: ProxyProvider | null = null;
     try {
-      providerId = getProxyProviderForUrl(new URL(row.upstream_url)).id;
+      provider = getProxyProviderForUrl(new URL(row.upstream_url));
     } catch {
-      providerId = null;
+      provider = null;
     }
+    const providerId = provider?.id ?? null;
+    const summary = summarizeStoredProxyRequest({
+      ...row,
+      account_metadata: providerId
+        ? await getLinkedAccountMetadata({
+            userId: row.user_id,
+            provider: providerId,
+          })
+        : null,
+    });
+    // Finished requests have no stored payload left to read a scope from.
+    const approvalScope =
+      provider?.approvalScope && row.status === "PENDING_APPROVAL"
+        ? provider.approvalScope(storedUpstreamRequest(row))
+        : undefined;
 
     return {
       kind,
@@ -177,6 +200,7 @@ async function loadTarget(
       apiKeyId: row.api_key_id,
       upstreamUrl: row.upstream_url,
       method: row.method,
+      approvalScope,
     };
   }
 
@@ -365,6 +389,7 @@ function parseOptions(
     const p = ProxyOptions.safeParse(raw);
     if (!p.success) return null;
     if (p.data.mode === "window") {
+      if (target.approvalScope === null) return null;
       if (p.data.scope === "endpoint" && !target.requesterIp) return null;
       if (p.data.scope === "provider" && !target.credentialProvider) {
         return null;
@@ -496,10 +521,17 @@ function renderTargetHtml(target: ApprovalTarget): string {
 
 function renderOptionsHtml(target: ApprovalTarget): string {
   if (target.kind === "proxy") {
+    const once = `<label><input type="radio" name="opt" value="once" checked /> Approve once</label>`;
+    if (target.approvalScope === null) {
+      return `${once}<p class="note">This request doesn't name its operation, so it can only be approved once.</p>`;
+    }
+    const endpoint = target.approvalScope
+      ? escapeHtml(target.approvalScope.label)
+      : "this endpoint";
     const windows = target.requesterIp
       ? APPROVAL_WINDOW_MINUTES.map(
           (m) =>
-            `<label><input type="radio" name="opt" value="window:endpoint:${m}" /> Approve this endpoint for ${m} minutes</label>`
+            `<label><input type="radio" name="opt" value="window:endpoint:${m}" /> Approve ${endpoint} for ${m} minutes</label>`
         ).join("")
       : "";
     const provider = target.credentialProvider
@@ -514,7 +546,7 @@ function renderOptionsHtml(target: ApprovalTarget): string {
           ).join("")}
         </details>`
       : "";
-    return `<label><input type="radio" name="opt" value="once" checked /> Approve once</label>${windows}${advanced}`;
+    return `${once}${windows}${advanced}`;
   }
   if (target.kind === "git" && target.operation === "push") {
     return `<label><input type="radio" name="opt" value="block_default" checked /> Allow push (block the default branch)</label>
@@ -969,6 +1001,7 @@ approveRouter.post("/:kind/:id", requireSessionJson, async (c) => {
       requesterIp: target.requesterIp,
       method: target.method,
       url: new URL(target.upstreamUrl),
+      scopeKey: target.approvalScope?.key,
       scope: proxyWindow?.scope ?? "endpoint",
       providerId: target.credentialProvider,
       grantId,
@@ -997,7 +1030,7 @@ approveRouter.post("/:kind/:id", requireSessionJson, async (c) => {
   const message = windowExpiresAt
     ? proxyWindow?.scope === "provider"
       ? `Approved. All ${target.credentialProvider} requests from this API key are auto-approved until ${windowExpiresAt}.`
-      : `Approved. Requests to this endpoint from this API key and IP are auto-approved until ${windowExpiresAt}.`
+      : `Approved. Requests ${target.approvalScope ? `for ${target.approvalScope.label}` : "to this endpoint"} from this API key and IP are auto-approved until ${windowExpiresAt}.`
     : "Approved.";
   return c.json({ ok: true, message });
 });

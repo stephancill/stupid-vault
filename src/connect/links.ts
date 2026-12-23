@@ -20,6 +20,7 @@ export type ConnectableProvider =
 
 // Providers linked through a broker-hosted form instead of OAuth.
 const FORM_PROVIDERS = new Set<string>([
+  "aws",
   "imap",
   "apple-release",
   "apple-developer-id",

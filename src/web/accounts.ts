@@ -24,11 +24,18 @@ import {
 import { discoverImapSettings } from "../providers/imap/discovery";
 import { registerAppleDeveloperIdConnect } from "./appleDeveloperIdConnect";
 import { registerAppleReleaseConnect } from "./appleReleaseConnect";
+import { registerAwsConnect } from "./awsConnect";
 import { escapeHtml, sendPage } from "./pages";
 
 type CloudflareAccountMetadata = {
   id: string;
   name?: string;
+};
+
+type AwsAccountMetadata = {
+  accountId: string;
+  arn: string;
+  region: string;
 };
 
 type ImapAccountMetadata = {
@@ -44,6 +51,7 @@ const NOT_ENROLLED_MESSAGE =
 export const accountRouter = new Hono();
 registerAppleReleaseConnect(accountRouter);
 registerAppleDeveloperIdConnect(accountRouter);
+registerAwsConnect(accountRouter);
 
 // Connect pages use the PWA shell (theme incl. dark mode, nonce CSP). They
 // open outside the app's navigation (OAuth sheet or form), so no nav bar.
@@ -106,6 +114,7 @@ accountRouter.get("/", requireApiKey, async (c) => {
       const metadata = JSON.parse(metadata_json) as {
         cloudflare_accounts?: CloudflareAccountMetadata[];
         imap?: ImapAccountMetadata;
+        aws?: AwsAccountMetadata;
       };
       return { ...r, metadata };
     } catch {

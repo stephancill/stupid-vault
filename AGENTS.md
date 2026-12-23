@@ -92,9 +92,11 @@ Formatting/linting uses Biome.
 - `src/providers/<provider>/`:
   - `oauth.ts`: OAuth provider config
   - `proxy.ts`: proxy-provider implementation (host allowlist, token handling, interpretation)
+- `src/providers/aws/`: reading operations (`operations.ts`), host rules (`services.ts`), SigV4 and STS calls; `src/web/awsConnect.ts` is the connect form
 - `src/providers/imap/`: IMAP host auto-detection (connect flow)
 - `src/proxy/`:
   - `providerRegistry.ts`: routes URL host -> provider
+  - `contentType.ts`: which request bodies are JSON, text or binary
   - `requests.ts`: proxy request persistence + hashing
   - `interpret.ts`: delegates to provider interpretability
 - `migrations/`: SQLite schema migrations
@@ -146,7 +148,7 @@ To add a new provider:
 1. Add `src/providers/<id>/oauth.ts` for OAuth config
 2. Add `src/providers/<id>/proxy.ts` implementing:
    - `allowedHosts`
-   - `getAccessToken` (refresh vs direct)
+   - `getAuthorizationHeaderValue` (refresh vs direct)
    - `applyUpstreamRequestHeaderDefaults`
    - `interpretRequest` (best-effort human readable)
 3. Register provider in:
@@ -154,6 +156,23 @@ To add a new provider:
    - `src/proxy/providerRegistry.ts` (proxy)
 4. Update docs in `skills/stupid-vault/` as needed
 5. Add/adjust tests
+
+Providers without a bearer token (AWS) use the optional hooks in
+`src/proxy/provider.ts` instead of `getAuthorizationHeaderValue` and OAuth:
+`signRequest`, `checkRequest`, `approvalScope`, `canonicalizeUrl` and
+`responseHeaders`. They are linked through a form (`FORM_PROVIDERS` in
+`src/connect/links.ts`).
+
+AWS rules (see `docs/AWS.md`):
+
+- Keep it generic: any service and operation works, and the user's approval is the
+  control. Don't add per-service or per-operation code; `services.ts` only lists hosts
+  and signing names that break the usual pattern.
+- Never accept a host whose name a customer can choose.
+- `readAwsRequest` refuses only what AWS could read differently from the approval page,
+  and calls that hand out AWS credentials. It runs at creation and execution.
+- Role credentials stay in memory. Never put AWS response text from a failed signature
+  or STS call in errors, rows or responses; it can repeat signing data.
 
 ### Git session lifecycle (`/v1/git`)
 

@@ -7,6 +7,7 @@ import { requireApiKey } from "../auth/apiKey";
 import {
   CredentialError,
   deleteGrantsForTarget,
+  getLinkedAccountMetadata,
   storeRotatedCredential,
   unlockCredential,
 } from "../credentials/store";
@@ -15,12 +16,21 @@ import { env } from "../env";
 import { OAuthTokenRefreshError } from "../oauth/flow";
 import { approvalPath } from "../passkey/webauthn";
 import { findActiveApprovalWindow } from "../proxy/approvalWindows";
+import { bodyKind, mediaType } from "../proxy/contentType";
 import { interpretProxyRequest } from "../proxy/interpret";
-import type { ProxyProvider } from "../proxy/provider";
+import type {
+  ProxyProvider,
+  ProxyUpstreamRequest,
+  SignedUpstreamRequest,
+} from "../proxy/provider";
 import { getProxyProviderForUrl } from "../proxy/providerRegistry";
 import { readBodyWithLimit } from "../proxy/readLimit";
 import { createProxyRequest } from "../proxy/requests";
-import { decodeBodyForInterpret, truncate } from "../proxy/summary";
+import {
+  decodeBodyForInterpret,
+  storedUpstreamRequest,
+  truncate,
+} from "../proxy/summary";
 import { validateUpstreamUrl } from "../proxy/url";
 import { notifyUser } from "../push/notify";
 
@@ -34,7 +44,7 @@ const CreateProxyRequestSchema = z.object({
 });
 
 function normalizeHeaders(
-  providerExtraAllowed: Set<string>,
+  provider: ProxyProvider,
   headers: Record<string, string> | undefined
 ): Record<string, string> {
   const out: Record<string, string> = {};
@@ -53,7 +63,8 @@ function normalizeHeaders(
       k !== "content-type" &&
       k !== "if-match" &&
       k !== "if-none-match" &&
-      !providerExtraAllowed.has(k)
+      !provider.extraAllowedRequestHeaders.has(k) &&
+      !provider.allowsRequestHeader?.(k)
     ) {
       continue;
     }
@@ -79,14 +90,16 @@ function encodeRequestBodyBase64(params: {
   if (body == null) return {};
 
   const ctRaw = params.headers["content-type"];
-  const ct = ctRaw ? ctRaw.split(";", 1)[0]?.trim().toLowerCase() : undefined;
+  const ct = ctRaw ? mediaType(ctRaw) : undefined;
 
   // If the caller didn't specify a content-type, pick a reasonable default.
   // Interpretability should come from content-type when present.
   const inferredCt =
     ct ?? (typeof body === "string" ? "text/plain" : "application/json");
 
-  if (inferredCt === "application/json" || inferredCt.endsWith("+json")) {
+  const kind = bodyKind(inferredCt);
+
+  if (kind === "json") {
     const text = typeof body === "string" ? body : JSON.stringify(body);
     const bytes = new TextEncoder().encode(text);
     if (bytes.byteLength > 256 * 1024) throw new Error("body too large");
@@ -96,13 +109,7 @@ function encodeRequestBodyBase64(params: {
     };
   }
 
-  const isTextual =
-    inferredCt.startsWith("text/") ||
-    inferredCt === "application/x-www-form-urlencoded" ||
-    inferredCt.endsWith("+xml") ||
-    inferredCt === "application/xml";
-
-  if (isTextual) {
+  if (kind === "text") {
     if (typeof body !== "string") {
       throw new Error(
         "textual request bodies must be provided as a string (set content-type accordingly)"
@@ -474,19 +481,54 @@ proxyRouter.post("/requests/:id/execute", requireApiKey, async (c) => {
       return c.json({ error: "invalid_upstream_url", request_id: row.id }, 400);
     }
 
-    let authorization: string;
+    const stored = storedUpstreamRequest(row);
+    const refused = provider.checkRequest?.(stored);
+    if (refused) {
+      await database
+        .query(
+          "UPDATE proxy_requests SET status = 'FAILED', updated_at = ?, error_code = 'REQUEST_REFUSED', error_message = ? WHERE id = ?;"
+        )
+        .run(new Date().toISOString(), refused, row.id);
+      return c.json(
+        { error: "invalid_request", message: refused, request_id: row.id },
+        400
+      );
+    }
+
+    const reqHeaders = stored.headers;
+
+    // Never allow caller-provided Authorization.
+    delete reqHeaders.authorization;
+
+    // Internal broker hints (not forwarded upstream).
+    delete reqHeaders["x-pb-timezone"];
+
+    let authorization: string | undefined;
+    let signed: SignedUpstreamRequest | undefined;
     try {
-      const authResult = await provider.getAuthorizationHeaderValue({
-        storedCredential,
-      });
-      authorization = authResult.authorization;
-      if (authResult.updatedCredential) {
-        await storeRotatedCredential({
-          userId: row.user_id,
-          linkedAccountId: unlocked.linkedAccountId,
-          provider: unlocked.provider,
-          plaintext: authResult.updatedCredential,
+      if (provider.signRequest) {
+        provider.applyUpstreamRequestHeaderDefaults({ headers: reqHeaders });
+        signed = await provider.signRequest({
+          ...stored,
+          method,
+          storedCredential,
+          requestId: row.id,
         });
+      } else if (provider.getAuthorizationHeaderValue) {
+        const authResult = await provider.getAuthorizationHeaderValue({
+          storedCredential,
+        });
+        authorization = authResult.authorization;
+        if (authResult.updatedCredential) {
+          await storeRotatedCredential({
+            userId: row.user_id,
+            linkedAccountId: unlocked.linkedAccountId,
+            provider: unlocked.provider,
+            plaintext: authResult.updatedCredential,
+          });
+        }
+      } else {
+        throw new Error(`provider ${provider.id} has no authentication`);
       }
     } catch (err) {
       const now = new Date().toISOString();
@@ -529,31 +571,15 @@ proxyRouter.post("/requests/:id/execute", requireApiKey, async (c) => {
       return c.json({ error: "auth_failed", request_id: row.id }, 502);
     }
 
-    let reqHeaders: Record<string, string> = {};
-    if (row.request_headers_json) {
-      try {
-        reqHeaders = JSON.parse(row.request_headers_json) as Record<
-          string,
-          string
-        >;
-      } catch {
-        reqHeaders = {};
-      }
+    if (!signed) {
+      provider.applyUpstreamRequestHeaderDefaults({ headers: reqHeaders });
     }
-
-    // Never allow caller-provided Authorization.
-    delete (reqHeaders as Record<string, string>).authorization;
-
-    // Internal broker hints (not forwarded upstream).
-    delete (reqHeaders as Record<string, string>)["x-pb-timezone"];
-
-    provider.applyUpstreamRequestHeaderDefaults({ headers: reqHeaders });
 
     const upstreamHeaders = new Headers();
-    for (const [k, v] of Object.entries(reqHeaders)) {
+    for (const [k, v] of Object.entries(signed?.headers ?? reqHeaders)) {
       upstreamHeaders.set(k, v);
     }
-    upstreamHeaders.set("authorization", authorization);
+    if (authorization) upstreamHeaders.set("authorization", authorization);
 
     const bodyBytes = row.request_body_base64
       ? Buffer.from(row.request_body_base64, "base64")
@@ -563,19 +589,29 @@ proxyRouter.post("/requests/:id/execute", requireApiKey, async (c) => {
     const timeout = setTimeout(() => ctrl.abort(), 60_000);
     let res: Response;
     try {
-      res = await fetchWithAllowedRedirects({
-        url: row.upstream_url,
-        init: {
-          method,
-          headers: upstreamHeaders,
-          body: bodyBytes,
-          signal: ctrl.signal,
-        },
-        maxRedirects: 5,
-        provider,
-        userId: auth.userId,
-        storedCredential,
-      });
+      const init: RequestInit = {
+        method,
+        headers: upstreamHeaders,
+        body: bodyBytes,
+        signal: ctrl.signal,
+      };
+      res = signed
+        ? // A signature is for one URL, so redirects go back to the caller.
+          // no-store keeps private responses out of Cloudflare's cache, which
+          // could also change signed headers such as range.
+          await fetch(signed.url, {
+            ...init,
+            redirect: "manual",
+            cache: "no-store",
+          })
+        : await fetchWithAllowedRedirects({
+            url: row.upstream_url,
+            init,
+            maxRedirects: 5,
+            provider,
+            userId: auth.userId,
+            storedCredential,
+          });
     } finally {
       clearTimeout(timeout);
     }
@@ -613,7 +649,31 @@ proxyRouter.post("/requests/:id/execute", requireApiKey, async (c) => {
 
     const outHeaders = new Headers();
     outHeaders.set("X-Proxy-Request-Id", row.id);
+    for (const name of provider.responseHeaders ?? []) {
+      const value = res.headers.get(name);
+      if (value) outHeaders.set(name, value);
+    }
+
+    const withheld = signed?.withholdResponse({ status: res.status, body });
+    if (withheld) {
+      return c.json(
+        {
+          error: "upstream_response_withheld",
+          message: withheld,
+          upstream_http_status: res.status,
+          request_id: row.id,
+        },
+        502,
+        Object.fromEntries(outHeaders)
+      );
+    }
+
     if (contentType) outHeaders.set("Content-Type", contentType);
+
+    // Responses with these statuses must not have a body, not even empty.
+    if ([204, 205, 304].includes(res.status)) {
+      return new Response(null, { status: res.status, headers: outHeaders });
+    }
 
     const ab = body.buffer.slice(
       body.byteOffset,
@@ -693,21 +753,20 @@ proxyRouter.post("/request", requireApiKey, async (c) => {
     );
   }
 
+  let canonicalUrl: string | undefined;
+  if (provider.canonicalizeUrl) {
+    try {
+      canonicalUrl = provider.canonicalizeUrl(validatedUrl);
+      validatedUrl = new URL(canonicalUrl);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return c.json({ error: "invalid_upstream_url", message: msg }, 400);
+    }
+  }
+
   const requesterIp = getRequesterIp(c);
 
-  const approvalWindow = await findActiveApprovalWindow({
-    userId: auth.userId,
-    apiKeyId: auth.apiKeyId,
-    requesterIp,
-    method: methodNorm,
-    url: validatedUrl,
-    providerId: provider.id,
-  });
-
-  const normalizedHeaders = normalizeHeaders(
-    provider.extraAllowedRequestHeaders,
-    headers
-  );
+  const normalizedHeaders = normalizeHeaders(provider, headers);
   let bodyBase64: string | undefined;
   let impliedContentType: string | undefined;
   try {
@@ -728,6 +787,35 @@ proxyRouter.post("/request", requireApiKey, async (c) => {
     normalizedHeaders["content-type"] = impliedContentType;
   }
 
+  const upstreamRequest: ProxyUpstreamRequest = {
+    method: methodNorm,
+    url: validatedUrl,
+    headers: normalizedHeaders,
+    bodyBytes: bodyBase64
+      ? new Uint8Array(Buffer.from(bodyBase64, "base64"))
+      : null,
+  };
+  const refused = provider.checkRequest?.(upstreamRequest);
+  if (refused) {
+    return c.json({ error: "invalid_request", message: refused }, 400);
+  }
+
+  // Undefined: the provider's windows cover method + host + path. Null: the
+  // operation is unknown, so no window (not even a provider-wide one) covers it.
+  const approvalScope = provider.approvalScope?.(upstreamRequest);
+  const approvalWindow =
+    approvalScope === null
+      ? null
+      : await findActiveApprovalWindow({
+          userId: auth.userId,
+          apiKeyId: auth.apiKeyId,
+          requesterIp,
+          method: methodNorm,
+          url: validatedUrl,
+          scopeKey: approvalScope?.key,
+          providerId: provider.id,
+        });
+
   const decodedForInterpret = decodeBodyForInterpret({
     contentType: normalizedHeaders["content-type"],
     bodyBase64,
@@ -739,6 +827,7 @@ proxyRouter.post("/request", requireApiKey, async (c) => {
     apiKeyLabelSnapshot: auth.apiKeyLabel,
     requesterIp: requesterIp ?? undefined,
     upstreamUrl,
+    canonicalUrl,
     method: methodNorm,
     headers: normalizedHeaders,
     bodyBase64,
@@ -752,7 +841,13 @@ proxyRouter.post("/request", requireApiKey, async (c) => {
   // Inside an approval window for this endpoint, skip the approval round-trip
   // and reuse the window's credential grant. (We still create a proxy_request
   // row for auditability and idempotency semantics.)
-  if (approvalWindow && created.status === "PENDING_APPROVAL") {
+  // A reused idempotency key returns the earlier request; the window was matched
+  // against this one, so it must not approve a different one.
+  if (
+    approvalWindow &&
+    created.sameRequest &&
+    created.status === "PENDING_APPROVAL"
+  ) {
     await database
       .query(
         "UPDATE proxy_requests SET status = 'APPROVED', grant_id = ?, updated_at = ?, error_code = NULL, error_message = NULL WHERE id = ? AND user_id = ? AND status = 'PENDING_APPROVAL';"
@@ -778,6 +873,7 @@ proxyRouter.post("/request", requireApiKey, async (c) => {
       event: {
         upstream_url: upstreamUrl,
         api_key_label: auth.apiKeyLabel,
+        ...(approvalScope ? { operation: approvalScope.label } : {}),
       },
     });
   }
@@ -791,7 +887,7 @@ proxyRouter.post("/request", requireApiKey, async (c) => {
         userId: auth.userId,
         notification: {
           title: `Auto-approved: ${auth.apiKeyLabel}`,
-          body: `${where}\nApproval window for ${approvalWindow.scope === "provider" ? `all ${provider.id} requests` : "this endpoint"} until ${approvalWindow.expiresAt.slice(11, 16)} UTC`,
+          body: `${approvalScope ? `${approvalScope.label}\n` : ""}${where}\nApproval window for ${approvalWindow.scope === "provider" ? `all ${provider.id} requests` : approvalScope ? "this operation" : "this endpoint"} until ${approvalWindow.expiresAt.slice(11, 16)} UTC`,
           url: "/app",
           tag: `proxy:${created.requestId}`,
         },
@@ -805,8 +901,17 @@ proxyRouter.post("/request", requireApiKey, async (c) => {
         headers: normalizedHeaders,
         bodyJson: decodedForInterpret.bodyJson,
         bodyText: decodedForInterpret.bodyText,
+        bodyBytes: upstreamRequest.bodyBytes ?? undefined,
+        accountMetadata: await getLinkedAccountMetadata({
+          userId: auth.userId,
+          provider: provider.id,
+        }),
       });
-      const lines = [interpreted.summary, where];
+      const lines = [
+        interpreted.summary,
+        ...(interpreted.notificationLines ?? []),
+        where,
+      ];
       if (consentHint) lines.push(`Note: ${truncate(consentHint, 200)}`);
       await notifyUser({
         userId: auth.userId,

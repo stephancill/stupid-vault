@@ -8,6 +8,8 @@ function truncate(s: string, max: number): string {
 export type InterpretedRequest = {
   summary: string;
   details: string[];
+  // Extra lines for the push notification.
+  notificationLines?: string[];
 };
 
 export type ProxyInterpretInput = {
@@ -16,6 +18,9 @@ export type ProxyInterpretInput = {
   headers?: Record<string, string>;
   bodyJson?: unknown;
   bodyText?: string;
+  bodyBytes?: Uint8Array;
+  // Non-secret metadata of the linked account (linked_accounts.metadata_json).
+  accountMetadata?: unknown;
   // Optional provider credential context for richer interpretation.
   // Must never be rendered directly.
   storedCredential?: string;

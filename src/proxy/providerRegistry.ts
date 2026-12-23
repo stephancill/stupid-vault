@@ -1,3 +1,4 @@
+import { awsProxyProvider } from "../providers/aws/proxy";
 import { cloudflareProxyProvider } from "../providers/cloudflare/proxy";
 import { githubProxyProvider } from "../providers/github/proxy";
 import { googleProxyProvider } from "../providers/google/proxy";
@@ -9,6 +10,7 @@ const PROVIDERS: ProxyProvider[] = [
   githubProxyProvider,
   spotifyProxyProvider,
   cloudflareProxyProvider,
+  awsProxyProvider,
 ];
 
 export function listProxyProviders(): ProxyProvider[] {

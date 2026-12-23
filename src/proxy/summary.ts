@@ -1,4 +1,6 @@
+import { bodyKind } from "./contentType";
 import { interpretProxyRequest } from "./interpret";
+import type { ProxyUpstreamRequest } from "./provider";
 
 export function truncate(s: string, max: number): string {
   if (s.length <= max) return s;
@@ -16,19 +18,11 @@ export function decodeBodyForInterpret(params: {
   if (!params.bodyBase64) return {};
 
   const bytes = Buffer.from(params.bodyBase64, "base64");
-  const ctRaw = params.contentType;
-  const ct = ctRaw ? ctRaw.split(";", 1)[0]?.trim().toLowerCase() : "";
+  const kind = bodyKind(params.contentType);
 
-  const isJson = ct === "application/json" || ct.endsWith("+json");
-  const isTextual =
-    ct.startsWith("text/") ||
-    ct === "application/x-www-form-urlencoded" ||
-    ct.endsWith("+xml") ||
-    ct === "application/xml";
-
-  if (isJson || isTextual) {
+  if (kind !== "binary") {
     const text = new TextDecoder().decode(bytes);
-    if (isJson) {
+    if (kind === "json") {
       try {
         return {
           bodyText: text,
@@ -50,22 +44,41 @@ export function decodeBodyForInterpret(params: {
   };
 }
 
+function parseStoredHeaders(json: string | null): Record<string, string> {
+  if (!json) return {};
+  try {
+    return JSON.parse(json) as Record<string, string>;
+  } catch {
+    return {};
+  }
+}
+
+// The provider-facing view of a stored proxy request.
+export function storedUpstreamRequest(row: {
+  upstream_url: string;
+  method: string;
+  request_headers_json: string | null;
+  request_body_base64: string | null;
+}): ProxyUpstreamRequest {
+  return {
+    url: new URL(row.upstream_url),
+    method: row.method,
+    headers: parseStoredHeaders(row.request_headers_json),
+    bodyBytes: row.request_body_base64
+      ? new Uint8Array(Buffer.from(row.request_body_base64, "base64"))
+      : null,
+  };
+}
+
 // Plain-text summary of a stored proxy request for the approval page.
 export function summarizeStoredProxyRequest(row: {
   upstream_url: string;
   method: string;
   request_headers_json: string | null;
   request_body_base64: string | null;
+  account_metadata?: unknown;
 }): { action: string; details: string[]; request: string; body?: string } {
-  const url = new URL(row.upstream_url);
-  let headers: Record<string, string> = {};
-  if (row.request_headers_json) {
-    try {
-      headers = JSON.parse(row.request_headers_json) as Record<string, string>;
-    } catch {
-      headers = {};
-    }
-  }
+  const { url, headers, bodyBytes } = storedUpstreamRequest(row);
   const decoded = decodeBodyForInterpret({
     contentType: headers["content-type"],
     bodyBase64: row.request_body_base64 ?? undefined,
@@ -76,6 +89,8 @@ export function summarizeStoredProxyRequest(row: {
     headers,
     bodyJson: decoded.bodyJson,
     bodyText: decoded.bodyText,
+    bodyBytes: bodyBytes ?? undefined,
+    accountMetadata: row.account_metadata,
   });
 
   return {

@@ -148,7 +148,11 @@ def parse_body(data_parts: list[str], headers: dict[str, str]) -> Any | None:
             content_type = v.lower()
             break
 
-    if "application/json" in content_type or "+json" in content_type:
+    if (
+        "application/json" in content_type
+        or "+json" in content_type
+        or "application/x-amz-json-1." in content_type
+    ):
         try:
             return json.loads(raw)
         except json.JSONDecodeError:
