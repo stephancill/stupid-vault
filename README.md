@@ -13,6 +13,7 @@ Passkey-controlled permissions gate + proxy API for third-party providers, with 
 - GitHub
 - Spotify
 - Cloudflare
+- AWS: Lambda (incl. MicroVMs), S3, CloudWatch Logs, Service Quotas, STS and IAM; the broker signs each approved request, so the secret key never leaves it (`docs/AWS.md`)
 - Generic IMAP email (read-only, via `/v1/email`)
 - Apple release signing: GitHub Actions runs sign and upload TestFlight builds, or sign macOS apps with Developer ID and notarize them (`tools/vault-codesign`), through `/v1/release`, authenticated with GitHub OIDC, while the keys stay in the broker (`docs/APPLE_RELEASE_SESSIONS.md`)
 
@@ -111,10 +112,10 @@ Everything the user does happens in the stupid vault PWA at `/app` (installable;
 - **Sign in** with the passkey (usernameless). The first visit on an empty broker offers **Create account**, which creates the passkey that encrypts linked accounts.
 - **Requests**: pending requests (tap to review) and recent decisions. Approve with the passkey or Deny.
 - **API keys**: create (shown once), rename, rotate, delete (the label can be reused right away; deleting also removes the key's requests from the list, the audit log keeps them). Each key shows where it was issued to and last used from (IP, edge geolocation, user agent). CLIs can instead get a key through device sign-in (`/device`: enter or confirm the code the CLI shows, then approve); agents get 6-hour **session keys** this way.
-- **Accounts**: connect/disconnect Google, GitHub, Spotify and Cloudflare (OAuth) and IMAP email (read-only form).
+- **Accounts**: connect/disconnect Google, GitHub, Spotify and Cloudflare (OAuth), AWS (access key and role form) and IMAP email (read-only form).
 - **Settings**: enable notifications on this device, list/remove devices, send a test push, replace the passkey, sign out.
 
-Approvals: proxy requests can be approved once or for 15/60 minutes per endpoint (an approval window, scoped to API key + requester IP + method + host + path). An **Advanced** section (collapsed by default, with a warning) can instead open a 15/60 minute window for every request to the provider from that API key (from any IP, so agents on rotating egress IPs are covered).
+Approvals: proxy requests can be approved once or for 15/60 minutes per endpoint (an approval window, scoped to API key + requester IP + method + host + path, and for AWS also the operation). An **Advanced** section (collapsed by default, with a warning) can instead open a 15/60 minute window for every request to the provider from that API key (from any IP, so agents on rotating egress IPs are covered).
 
 ## Public API
 
@@ -146,7 +147,7 @@ Upstream constraints
 - response size cap: 1 MiB
 - request body cap: 256 KiB
 - request bodies are stored as bytes and interpreted based on `content-type`
-  - JSON: send an object/array (or JSON string) with `content-type: application/json`
+  - JSON: send an object/array (or JSON string) with `content-type: application/json` (or `application/x-amz-json-1.1` for AWS)
   - Text: send a string with `content-type: text/*`
   - Binary: send a base64 string and set `content-type` appropriately
 - result TTL is short-lived and responses are consumed on first retrieval

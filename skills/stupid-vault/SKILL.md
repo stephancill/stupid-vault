@@ -1,6 +1,6 @@
 ---
 name: stupid-vault
-description: Use stupid vault (the user's credential broker) for approval-gated external API access, Git smart-HTTP operations, and read-only email access when local credentials are unavailable or not desired. Use the bundled Python CLI at scripts/vault_proxy.py for proxy requests (create, poll, execute) instead of hand-writing polling logic. Supports Google, GitHub, Spotify, Cloudflare, and generic IMAP email (read-only).
+description: Use stupid vault (the user's credential broker) for approval-gated external API access, Git smart-HTTP operations, and read-only email access when local credentials are unavailable or not desired. Use the bundled Python CLI at scripts/vault_proxy.py for proxy requests (create, poll, execute) instead of hand-writing polling logic. Supports Google, GitHub, Spotify, Cloudflare, AWS (Lambda and MicroVMs, S3, CloudWatch Logs, Service Quotas, IAM), and generic IMAP email (read-only).
 ---
 
 # stupid vault
@@ -117,8 +117,50 @@ Never include upstream `authorization` headers; broker injects OAuth.
 - GitHub: `api.github.com`
 - Spotify: `api.spotify.com`
 - Cloudflare: `api.cloudflare.com/client/v4/*`
+- AWS: `lambda`, `s3`, `logs`, `servicequotas` and `sts` as `<service>.<region>.amazonaws.com`, and `iam.amazonaws.com` (see below)
 
 For unsupported hosts, explain that provider support must be added first.
+
+## AWS
+
+Send plain, unsigned requests to the AWS REST endpoints; the broker signs them after
+the user approves. Never ask the user for AWS keys: they link the account in the app
+(Accounts → aws). `GET /v1/accounts/` shows the linked account ID, ARN and default
+region.
+
+```bash
+VAULT=<skill-dir>/scripts/vault_proxy.py
+
+# Who am I (STS and IAM: form body with Action; only GetCallerIdentity on STS)
+python3 "$VAULT" -H "content-type: application/x-www-form-urlencoded" \
+  -d "Action=GetCallerIdentity&Version=2011-06-15" \
+  "https://sts.us-east-1.amazonaws.com/"
+
+# Lambda (MicroVMs are under /2025-09-09/)
+python3 "$VAULT" "https://lambda.us-east-1.amazonaws.com/2025-09-09/microvm-images"
+
+# CloudWatch Logs (Service Quotas is the same with ServiceQuotasV20190624.<Operation>)
+python3 "$VAULT" -H "content-type: application/x-amz-json-1.1" \
+  -H "x-amz-target: Logs_20140328.FilterLogEvents" \
+  -d '{"logGroupName":"/aws/lambda/my-fn","limit":20}' \
+  "https://logs.us-east-1.amazonaws.com/"
+
+# Small S3 upload: base64 body with a binary content-type, path-style URL
+python3 "$VAULT" -X PUT -H "content-type: application/octet-stream" \
+  --data-binary "$(base64 < app.zip | tr -d '\n')" \
+  "https://s3.us-east-1.amazonaws.com/my-bucket/app.zip"
+```
+
+- Request bodies are limited to 256 KiB and responses to 1 MiB. There are no
+  multipart uploads.
+- Percent-encode form values yourself (`--data-urlencode` does not encode here).
+- Send `{}` when a JSON operation takes no parameters.
+- Don't send `authorization` or other signing headers. Other `x-amz-*` headers are
+  refused, except `x-amz-target` and `x-amz-checksum-*`.
+- A 301 or 307 from S3 usually means the wrong region; use the region it names.
+- Operations that return AWS credentials (`AssumeRole`, `CreateAccessKey`, …) are
+  blocked. Don't look for a way around it.
+- An approval window covers one operation, such as `FilterLogEvents`.
 
 ## Git Smart-HTTP (Separate from /v1/proxy)
 

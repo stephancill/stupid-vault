@@ -14,6 +14,8 @@ export async function createProxyRequest(params: {
   apiKeyLabelSnapshot: string;
   requesterIp?: string;
   upstreamUrl: string;
+  // Provider-specific canonical form; defaults to canonicalizeUrl.
+  canonicalUrl?: string;
   method: string;
   headers?: Record<string, string>;
   // Request body bytes, base64-encoded.
@@ -28,9 +30,11 @@ export async function createProxyRequest(params: {
   status: string;
   approvalExpiresAt: string;
   isNew: boolean;
+  // False when the idempotency key belongs to an earlier, different request.
+  sameRequest: boolean;
 }> {
   const url = validateUpstreamUrl(params.upstreamUrl);
-  const canonicalUrl = canonicalizeUrl(url);
+  const canonicalUrl = params.canonicalUrl ?? canonicalizeUrl(url);
 
   const method = params.method.toUpperCase();
   const headers = params.headers ?? {};
@@ -71,6 +75,7 @@ export async function createProxyRequest(params: {
         status: existing.status,
         approvalExpiresAt: existing.approval_expires_at,
         isNew: false,
+        sameRequest: existing.request_hash === requestHash,
       };
     }
   }
@@ -113,6 +118,7 @@ export async function createProxyRequest(params: {
     status: "PENDING_APPROVAL",
     approvalExpiresAt,
     isNew: true,
+    sameRequest: true,
   };
 }
 

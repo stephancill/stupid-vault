@@ -23,6 +23,7 @@ import {
 } from "../crypto/ecies";
 import { db } from "../db/client";
 import { parseCredential as parseImapCredential } from "../email/credential";
+import { parseAwsCredential } from "../providers/aws/credential";
 
 export type GrantTargetKind = "proxy" | "git" | "email" | "window" | "release";
 
@@ -88,6 +89,26 @@ export async function getActiveLinkedAccount(params: {
   };
 }
 
+export async function getLinkedAccountMetadata(params: {
+  userId: string;
+  provider: string;
+}): Promise<unknown> {
+  const database = await db();
+  const row = (await database
+    .query(
+      "SELECT metadata_json FROM linked_accounts WHERE user_id = ? AND provider = ? AND status = 'active' LIMIT 1;"
+    )
+    .get(params.userId, params.provider)) as {
+    metadata_json: string | null;
+  } | null;
+  if (!row?.metadata_json) return null;
+  try {
+    return JSON.parse(row.metadata_json);
+  } catch {
+    return null;
+  }
+}
+
 // Non-secret display metadata, so listing accounts never needs a decrypt.
 export function deriveCredentialMetadata(params: {
   provider: string;
@@ -128,6 +149,14 @@ export function deriveCredentialMetadata(params: {
         developerIdCertificateId: cred.developerIdCertificateId,
         developerIdCertificate: cred.developerIdCertificate,
       },
+    };
+  }
+
+  if (params.provider === "aws") {
+    const cred = parseAwsCredential(params.plaintext);
+    if (!cred) return null;
+    return {
+      aws: { accountId: cred.accountId, arn: cred.arn, region: cred.region },
     };
   }
 

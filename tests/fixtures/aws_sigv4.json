@@ -1,0 +1,182 @@
+{
+  "botocore": "1.45.8",
+  "now": "2026-01-02T03:04:05Z",
+  "accessKeyId": "AKIAIOSFODNN7EXAMPLE",
+  "secretAccessKey": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+  "vectors": [
+    {
+      "name": "GET with a query",
+      "method": "GET",
+      "url": "https://lambda.us-east-1.amazonaws.com/2015-03-31/functions?Marker=b&MaxItems=5&FunctionVersion=ALL",
+      "sent": "https://lambda.us-east-1.amazonaws.com/2015-03-31/functions?FunctionVersion=ALL&Marker=b&MaxItems=5",
+      "headers": {},
+      "body": null,
+      "service": "lambda",
+      "region": "us-east-1",
+      "sessionToken": null,
+      "expected": {
+        "x-amz-date": "20260102T030405Z",
+        "authorization": "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20260102/us-east-1/lambda/aws4_request, SignedHeaders=host;x-amz-date, Signature=d115f33a09281df0c832b9acc8840707ef946fcc868907e116e7f5f8d6e700e0"
+      }
+    },
+    {
+      "name": "query value with a space and a plus",
+      "method": "GET",
+      "url": "https://s3.eu-west-1.amazonaws.com/my-bucket?prefix=a%20b%2Bc&list-type=2&delimiter=%2F&start-after=x+y",
+      "sent": "https://s3.eu-west-1.amazonaws.com/my-bucket?delimiter=%2F&list-type=2&prefix=a%20b%2Bc&start-after=x%20y",
+      "headers": {},
+      "body": null,
+      "service": "s3",
+      "region": "eu-west-1",
+      "sessionToken": null,
+      "expected": {
+        "x-amz-date": "20260102T030405Z",
+        "x-amz-content-sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "authorization": "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20260102/eu-west-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=e97d43b9b997e6b026dc5974d7c4158b5c4866f84b601aef0ea7c231b5cbb0c2"
+      }
+    },
+    {
+      "name": "query in byte order, not locale order",
+      "method": "GET",
+      "url": "https://lambda.us-east-1.amazonaws.com/2025-09-09/microvms?b=1&B=2&a=3&_=4",
+      "sent": "https://lambda.us-east-1.amazonaws.com/2025-09-09/microvms?B=2&_=4&a=3&b=1",
+      "headers": {},
+      "body": null,
+      "service": "lambda",
+      "region": "us-east-1",
+      "sessionToken": null,
+      "expected": {
+        "x-amz-date": "20260102T030405Z",
+        "authorization": "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20260102/us-east-1/lambda/aws4_request, SignedHeaders=host;x-amz-date, Signature=4163c6f1aaa5d15d58cc40304cf6f3bda1af7f53848c96d90641788247c54c5f"
+      }
+    },
+    {
+      "name": "JSON body with x-amz-target",
+      "method": "POST",
+      "url": "https://logs.us-east-1.amazonaws.com/",
+      "sent": "https://logs.us-east-1.amazonaws.com/",
+      "headers": {
+        "content-type": "application/x-amz-json-1.1",
+        "x-amz-target": "Logs_20140328.FilterLogEvents"
+      },
+      "body": "{\"logGroupName\":\"/aws/lambda/my-fn\",\"limit\":5}",
+      "service": "logs",
+      "region": "us-east-1",
+      "sessionToken": null,
+      "expected": {
+        "content-type": "application/x-amz-json-1.1",
+        "x-amz-target": "Logs_20140328.FilterLogEvents",
+        "x-amz-date": "20260102T030405Z",
+        "authorization": "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20260102/us-east-1/logs/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-target, Signature=c55a2e8eaa53144ca19dbeb3f5733df3c2a775907833c15858a4b425917eca5d"
+      }
+    },
+    {
+      "name": "form body",
+      "method": "POST",
+      "url": "https://sts.us-east-1.amazonaws.com/",
+      "sent": "https://sts.us-east-1.amazonaws.com/",
+      "headers": {
+        "content-type": "application/x-www-form-urlencoded"
+      },
+      "body": "Action=GetCallerIdentity&Version=2011-06-15",
+      "service": "sts",
+      "region": "us-east-1",
+      "sessionToken": null,
+      "expected": {
+        "content-type": "application/x-www-form-urlencoded",
+        "x-amz-date": "20260102T030405Z",
+        "authorization": "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20260102/us-east-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date, Signature=a00ee412dda0b48a0963d7ee2f37d60b53208cc567ca498cfeb9863db0ae4438"
+      }
+    },
+    {
+      "name": "S3 key with spaces and non-ASCII characters",
+      "method": "PUT",
+      "url": "https://s3.us-east-1.amazonaws.com/my-bucket/folder/café (1)+日本.txt",
+      "sent": "https://s3.us-east-1.amazonaws.com/my-bucket/folder/caf%C3%A9%20%281%29%2B%E6%97%A5%E6%9C%AC.txt",
+      "headers": {
+        "content-type": "application/octet-stream",
+        "content-md5": "XrY7u+Ae7tCTyyK7j1rNww=="
+      },
+      "body": "hello world",
+      "service": "s3",
+      "region": "us-east-1",
+      "sessionToken": null,
+      "expected": {
+        "content-type": "application/octet-stream",
+        "content-md5": "XrY7u+Ae7tCTyyK7j1rNww==",
+        "x-amz-date": "20260102T030405Z",
+        "x-amz-content-sha256": "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9",
+        "authorization": "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20260102/us-east-1/s3/aws4_request, SignedHeaders=content-md5;content-type;host;x-amz-content-sha256;x-amz-date, Signature=d89d8dfd527a7e76754779aa80003e73a24578bd55eae3a933464ef36d99a366"
+      }
+    },
+    {
+      "name": "session token",
+      "method": "GET",
+      "url": "https://lambda.us-east-1.amazonaws.com/2025-09-09/microvm-images",
+      "sent": "https://lambda.us-east-1.amazonaws.com/2025-09-09/microvm-images",
+      "headers": {},
+      "body": null,
+      "service": "lambda",
+      "region": "us-east-1",
+      "sessionToken": "IQoJb3JpZ2luX2VjEXAMPLE//token+with/special==",
+      "expected": {
+        "x-amz-date": "20260102T030405Z",
+        "x-amz-security-token": "IQoJb3JpZ2luX2VjEXAMPLE//token+with/special==",
+        "authorization": "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20260102/us-east-1/lambda/aws4_request, SignedHeaders=host;x-amz-date;x-amz-security-token, Signature=4e592ca10484e2e55d525453df46f2f14ef049eb99d46eeebc188fe22c1e1ef2"
+      }
+    },
+    {
+      "name": "S3 with a session token and a range",
+      "method": "GET",
+      "url": "https://s3.us-east-1.amazonaws.com/my-bucket/a/b.bin",
+      "sent": "https://s3.us-east-1.amazonaws.com/my-bucket/a/b.bin",
+      "headers": {
+        "range": "bytes=0-99"
+      },
+      "body": null,
+      "service": "s3",
+      "region": "us-east-1",
+      "sessionToken": "IQoJb3JpZ2luX2VjEXAMPLE//token+with/special==",
+      "expected": {
+        "range": "bytes=0-99",
+        "x-amz-date": "20260102T030405Z",
+        "x-amz-security-token": "IQoJb3JpZ2luX2VjEXAMPLE//token+with/special==",
+        "x-amz-content-sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "authorization": "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20260102/us-east-1/s3/aws4_request, SignedHeaders=host;range;x-amz-content-sha256;x-amz-date;x-amz-security-token, Signature=6a0a9479d45f1752d8755ea5f1ef0ee4f701f34ed4384cf8accec95e8bb724f5"
+      }
+    },
+    {
+      "name": "path that is escaped twice when signing",
+      "method": "GET",
+      "url": "https://lambda.us-east-1.amazonaws.com/2015-03-31/functions/arn:aws:lambda:us-east-1:123456789012:function:my-fn/configuration",
+      "sent": "https://lambda.us-east-1.amazonaws.com/2015-03-31/functions/arn%3Aaws%3Alambda%3Aus-east-1%3A123456789012%3Afunction%3Amy-fn/configuration",
+      "headers": {},
+      "body": null,
+      "service": "lambda",
+      "region": "us-east-1",
+      "sessionToken": null,
+      "expected": {
+        "x-amz-date": "20260102T030405Z",
+        "authorization": "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20260102/us-east-1/lambda/aws4_request, SignedHeaders=host;x-amz-date, Signature=2beb23e4d5c7c49cc8fd89b87a71c10bd27aade3ade0a2188c2e8c364751c930"
+      }
+    },
+    {
+      "name": "global IAM signed for us-east-1",
+      "method": "POST",
+      "url": "https://iam.amazonaws.com/",
+      "sent": "https://iam.amazonaws.com/",
+      "headers": {
+        "content-type": "application/x-www-form-urlencoded; charset=utf-8"
+      },
+      "body": "Action=GetRole&RoleName=a%20b&Version=2010-05-08",
+      "service": "iam",
+      "region": "us-east-1",
+      "sessionToken": null,
+      "expected": {
+        "content-type": "application/x-www-form-urlencoded; charset=utf-8",
+        "x-amz-date": "20260102T030405Z",
+        "authorization": "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20260102/us-east-1/iam/aws4_request, SignedHeaders=content-type;host;x-amz-date, Signature=fd84735de9370212d2b3c8a93157585e10cbd79fb6c0e3f3425c9710c74171d7"
+      }
+    }
+  ]
+}

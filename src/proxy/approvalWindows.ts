@@ -9,7 +9,8 @@ import { db } from "../db/client";
 
 export const APPROVAL_WINDOW_MINUTES = [15, 60] as const;
 
-// "endpoint": method + host + path, scoped to API key + requester IP.
+// "endpoint": method + host + path, scoped to API key + requester IP. Providers
+// can narrow the path to one operation (ProxyProvider.approvalScope).
 // "provider": every request routed to the provider from the API key
 // (advanced). Not IP-scoped: agents in cloud sandboxes, CI and VPNs egress
 // from rotating IPs, and the requester IP comes from a client-influenced
@@ -29,6 +30,7 @@ export function getApprovalWindowScope(params: {
   requesterIp: string;
   method: string;
   url: URL;
+  scopeKey?: string;
 }): {
   apiKeyId: string;
   requesterIp: string;
@@ -42,7 +44,7 @@ export function getApprovalWindowScope(params: {
     requesterIp: params.requesterIp,
     method: params.method.toUpperCase(),
     upstreamHost: params.url.hostname,
-    upstreamPath: params.url.pathname || "/",
+    upstreamPath: params.scopeKey ?? (params.url.pathname || "/"),
   };
 }
 
@@ -54,6 +56,7 @@ export async function findActiveApprovalWindow(params: {
   requesterIp: string | null;
   method: string;
   url: URL;
+  scopeKey?: string;
   providerId: string;
 }): Promise<{
   id: string;
@@ -113,6 +116,7 @@ export async function createApprovalWindow(params: {
   requesterIp: string | null;
   method: string;
   url: URL;
+  scopeKey?: string;
   scope: ApprovalWindowScope;
   providerId: string | null;
   grantId: string | null;
