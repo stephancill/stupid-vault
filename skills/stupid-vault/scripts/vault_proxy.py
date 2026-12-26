@@ -294,8 +294,9 @@ def execute_request(base_url: str, api_key: str, request_id: str) -> tuple[int, 
     }
     req = urllib.request.Request(url=url, method="POST", headers=headers)
 
+    # Slow models can take minutes; the broker gives up after 5.
     try:
-        with urllib.request.urlopen(req, timeout=120) as resp:
+        with urllib.request.urlopen(req, timeout=330) as resp:
             return resp.getcode(), resp.read()
     except urllib.error.HTTPError as err:
         return err.code, err.read()

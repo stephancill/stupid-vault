@@ -143,7 +143,7 @@ Proxy provider selection is based on `upstream_url.hostname`.
 
 To add a new provider:
 
-1. Add `src/providers/<id>/oauth.ts` for OAuth config
+1. Add `src/providers/<id>/oauth.ts` for OAuth config (`customFlow` when the provider isn't a standard code grant, see `openrouter`)
 2. Add `src/providers/<id>/proxy.ts` implementing:
    - `allowedHosts`
    - `getAccessToken` (refresh vs direct)

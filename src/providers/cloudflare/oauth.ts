@@ -1,5 +1,5 @@
 import { env } from "../../env";
-import type { OAuthProviderConfig } from "../../oauth/provider";
+import type { StandardOAuthProviderConfig } from "../../oauth/provider";
 
 // Scopes registered on the "stupid vault" OAuth client in Cloudflare
 // (Manage Account > OAuth clients). Only account-settings.read and
@@ -38,7 +38,7 @@ export const CLOUDFLARE_OAUTH_SCOPES = [
   "offline_access",
 ];
 
-export function cloudflareProvider(): OAuthProviderConfig {
+export function cloudflareProvider(): StandardOAuthProviderConfig {
   if (!env.CLOUDFLARE_OAUTH_CLIENT_ID || !env.CLOUDFLARE_OAUTH_CLIENT_SECRET) {
     throw new Error("Cloudflare OAuth env vars are required");
   }

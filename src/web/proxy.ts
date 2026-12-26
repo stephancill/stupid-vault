@@ -24,6 +24,9 @@ import { decodeBodyForInterpret, truncate } from "../proxy/summary";
 import { validateUpstreamUrl } from "../proxy/url";
 import { notifyUser } from "../push/notify";
 
+const DEFAULT_MAX_RESPONSE_BYTES = 1024 * 1024;
+const DEFAULT_UPSTREAM_TIMEOUT_MS = 60_000;
+
 const CreateProxyRequestSchema = z.object({
   upstream_url: z.string().min(1),
   method: z.string().optional().default("GET"),
@@ -560,7 +563,10 @@ proxyRouter.post("/requests/:id/execute", requireApiKey, async (c) => {
       : null;
 
     const ctrl = new AbortController();
-    const timeout = setTimeout(() => ctrl.abort(), 60_000);
+    const timeout = setTimeout(
+      () => ctrl.abort(),
+      provider.upstreamTimeoutMs ?? DEFAULT_UPSTREAM_TIMEOUT_MS
+    );
     let res: Response;
     try {
       res = await fetchWithAllowedRedirects({
@@ -581,7 +587,10 @@ proxyRouter.post("/requests/:id/execute", requireApiKey, async (c) => {
     }
 
     const contentType = res.headers.get("content-type");
-    const body = await readBodyWithLimit(res.body, 1024 * 1024);
+    const body = await readBodyWithLimit(
+      res.body,
+      provider.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES
+    );
 
     const terminalStatus =
       res.status >= 200 && res.status < 300 ? "SUCCEEDED" : "FAILED";

@@ -1,7 +1,7 @@
 import { env } from "../../env";
-import type { OAuthProviderConfig } from "../../oauth/provider";
+import type { StandardOAuthProviderConfig } from "../../oauth/provider";
 
-export function googleProvider(): OAuthProviderConfig {
+export function googleProvider(): StandardOAuthProviderConfig {
   if (!env.GOOGLE_OAUTH_CLIENT_ID || !env.GOOGLE_OAUTH_CLIENT_SECRET) {
     throw new Error("Google OAuth env vars are required");
   }

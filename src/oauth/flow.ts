@@ -1,6 +1,9 @@
 import * as oauth from "oauth4webapi";
 
-import type { OAuthProviderConfig } from "./provider";
+import type {
+  OAuthProviderConfig,
+  StandardOAuthProviderConfig,
+} from "./provider";
 
 export async function buildAuthorizationUrl(params: {
   provider: OAuthProviderConfig;
@@ -8,6 +11,16 @@ export async function buildAuthorizationUrl(params: {
   state: string;
   codeVerifier: string;
 }): Promise<string> {
+  if ("customFlow" in params.provider) {
+    return params.provider.customFlow.buildAuthorizationUrl({
+      redirectUri: params.redirectUri,
+      state: params.state,
+      codeChallenge: await oauth.calculatePKCECodeChallenge(
+        params.codeVerifier
+      ),
+    });
+  }
+
   const url = new URL(params.provider.authorizationEndpoint);
   url.searchParams.set("client_id", params.provider.clientId);
   url.searchParams.set("redirect_uri", params.redirectUri);
@@ -39,6 +52,19 @@ export async function exchangeAuthorizationCode(params: {
   expectedState: string;
   codeVerifier: string;
 }): Promise<oauth.TokenEndpointResponse> {
+  if ("customFlow" in params.provider) {
+    const query = params.currentUrl.searchParams;
+    if (query.get("state") !== params.expectedState) {
+      throw new Error("state mismatch");
+    }
+    const code = query.get("code");
+    if (!code) throw new Error("access was not granted");
+    return params.provider.customFlow.exchangeAuthorizationCode({
+      code,
+      codeVerifier: params.codeVerifier,
+    });
+  }
+
   const as: oauth.AuthorizationServer = {
     issuer: params.provider.issuer,
     authorization_endpoint: params.provider.authorizationEndpoint,
@@ -94,7 +120,7 @@ export class OAuthTokenRefreshError extends Error {
 }
 
 export async function refreshAccessToken(params: {
-  provider: OAuthProviderConfig;
+  provider: StandardOAuthProviderConfig;
   refreshToken: string;
 }): Promise<oauth.TokenEndpointResponse> {
   const as: oauth.AuthorizationServer = {

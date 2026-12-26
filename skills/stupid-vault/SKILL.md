@@ -1,6 +1,6 @@
 ---
 name: stupid-vault
-description: Use stupid vault (the user's credential broker) for approval-gated external API access, Git smart-HTTP operations, and read-only email access when local credentials are unavailable or not desired. Use the bundled Python CLI at scripts/vault_proxy.py for proxy requests (create, poll, execute) instead of hand-writing polling logic. Supports Google, GitHub, Spotify, Cloudflare, and generic IMAP email (read-only).
+description: Use stupid vault (the user's credential broker) for approval-gated external API access, Git smart-HTTP operations, and read-only email access when local credentials are unavailable or not desired. Use the bundled Python CLI at scripts/vault_proxy.py for proxy requests (create, poll, execute) instead of hand-writing polling logic. Supports Google, GitHub, Spotify, Cloudflare, OpenRouter (LLMs, Grok web/X search, image generation), and generic IMAP email (read-only).
 ---
 
 # stupid vault
@@ -117,8 +117,44 @@ Never include upstream `authorization` headers; broker injects OAuth.
 - GitHub: `api.github.com`
 - Spotify: `api.spotify.com`
 - Cloudflare: `api.cloudflare.com/client/v4/*`
+- OpenRouter: `openrouter.ai/api/v1/*` (inference, model listing and usage paths)
 
 For unsupported hosts, explain that provider support must be added first.
+
+## OpenRouter (models, Grok search, images)
+
+Requests spend the user's OpenRouter credits. The approval shows the model, any
+search and the prompt. For several calls, suggest that the user approves the
+endpoint for 15 or 60 minutes. Look up current model ids instead of guessing
+them: `GET /api/v1/models` (chat) and `GET /api/v1/images/models` (images).
+
+Grok with web and X search (omit `x_search` for the web only; it is billed per
+post and profile fetched, so filter with `allowed_x_handles`, `from_date` and
+`to_date` where you can):
+
+```bash
+python3 <skill-dir>/scripts/vault_proxy.py --approval-timeout 280 \
+  -H "content-type: application/json" \
+  -d '{"model":"<x-ai/grok model id>","messages":[{"role":"user","content":"What are people on X saying about Bun?"}],"tools":[{"type":"openrouter:web_search","parameters":{"engine":"native","x_search":{}}}]}' \
+  "https://openrouter.ai/api/v1/chat/completions"
+```
+
+Generate an image and save it (each result is base64 in `data[].b64_json`; never
+print it):
+
+```bash
+python3 <skill-dir>/scripts/vault_proxy.py --approval-timeout 280 \
+  -H "content-type: application/json" \
+  -d '{"model":"<image model id>","prompt":"A lighthouse at dusk","aspect_ratio":"16:9"}' \
+  "https://openrouter.ai/api/v1/images" > image.json
+python3 -c 'import base64,json; open("image.png","wb").write(base64.b64decode(json.load(open("image.json"))["data"][0]["b64_json"]))'
+```
+
+- `media_type` next to `b64_json` gives the actual format; name the file to match.
+- Pass reference images as HTTPS URLs in `input_references`: request bodies are
+  limited to 256 KiB, responses to 24 MiB. `"response_format":"url"` returns a
+  temporary download URL instead of the bytes.
+- Execution is one-time, so save the response: a retry is a new, billed request.
 
 ## Git Smart-HTTP (Separate from /v1/proxy)
 

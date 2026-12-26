@@ -1,7 +1,7 @@
 import { env } from "../../env";
-import type { OAuthProviderConfig } from "../../oauth/provider";
+import type { StandardOAuthProviderConfig } from "../../oauth/provider";
 
-export function githubProvider(): OAuthProviderConfig {
+export function githubProvider(): StandardOAuthProviderConfig {
   if (!env.GITHUB_OAUTH_CLIENT_ID || !env.GITHUB_OAUTH_CLIENT_SECRET) {
     throw new Error("GitHub OAuth env vars are required");
   }

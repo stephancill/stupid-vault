@@ -1,7 +1,7 @@
 import { env } from "../../env";
-import type { OAuthProviderConfig } from "../../oauth/provider";
+import type { StandardOAuthProviderConfig } from "../../oauth/provider";
 
-export function spotifyProvider(): OAuthProviderConfig {
+export function spotifyProvider(): StandardOAuthProviderConfig {
   if (!env.SPOTIFY_OAUTH_CLIENT_ID || !env.SPOTIFY_OAUTH_CLIENT_SECRET) {
     throw new Error("Spotify OAuth env vars are required");
   }

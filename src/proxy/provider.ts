@@ -1,6 +1,11 @@
 import type { InterpretedRequest, ProxyInterpretInput } from "./interpret";
 
-export type ProxyProviderId = "google" | "github" | "spotify" | "cloudflare";
+export type ProxyProviderId =
+  | "google"
+  | "github"
+  | "spotify"
+  | "cloudflare"
+  | "openrouter";
 
 export type ProxyProvider = {
   id: ProxyProviderId;
@@ -21,6 +26,10 @@ export type ProxyProvider = {
   // Provider-specific header keys allowed to be forwarded to upstream.
   // (Common headers are handled in the proxy layer.)
   extraAllowedRequestHeaders: Set<string>;
+
+  // Overrides of the proxy layer's response size and upstream timeout limits.
+  maxResponseBytes?: number;
+  upstreamTimeoutMs?: number;
 
   // Transform the stored credential from `linked_accounts` into an upstream
   // Authorization header value.

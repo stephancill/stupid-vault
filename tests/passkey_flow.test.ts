@@ -54,6 +54,12 @@ const cloudflareTokenRequests: URLSearchParams[] = [];
 const cloudflareUpstreamAuth: string[] = [];
 let cloudflareTokenCounter = 0;
 
+// OpenRouter stub: key exchange bodies and inference requests.
+const openrouterExchanges: JsonRecord[] = [];
+const openrouterCalls: Array<{ auth: string; body: string }> = [];
+// Bigger than the default 1 MiB response limit, like a generated image.
+const OPENROUTER_IMAGE = "A".repeat(3 * 1024 * 1024);
+
 await migrate();
 
 beforeAll(() => {
@@ -108,6 +114,20 @@ beforeAll(() => {
         status: 200,
         headers: { "content-type": "application/json" },
       });
+    }
+    if (url.hostname === "openrouter.ai") {
+      if (url.pathname === "/api/v1/auth/keys") {
+        const body = JSON.parse(String(init?.body)) as JsonRecord;
+        openrouterExchanges.push(body);
+        return body.code === "good_code"
+          ? Response.json({ key: "sk-or-v1-test", user_id: "user_1" })
+          : Response.json({ error: { code: 403 } }, { status: 403 });
+      }
+      openrouterCalls.push({
+        auth: new Headers(init?.headers).get("authorization") ?? "",
+        body: new TextDecoder().decode(init?.body as Uint8Array),
+      });
+      return Response.json({ data: [{ b64_json: OPENROUTER_IMAGE }] });
     }
     if (url.hostname === "web.push.apple.com") {
       pushes.push({
@@ -1305,4 +1325,84 @@ test("cloudflare connects over OAuth and refreshes with rotation", async () => {
   } finally {
     configureEnv(current);
   }
+});
+
+test("openrouter connects with PKCE and generates an image", async () => {
+  await resetDb();
+  await signUpWithKey("pb_flow_a");
+  openrouterExchanges.length = 0;
+  openrouterCalls.length = 0;
+
+  const startConnect = async () => {
+    const start = await getPage("/app/accounts/connect/openrouter");
+    expect(start.status).toBe(302);
+    const authorize = new URL(start.headers.get("location") ?? "");
+    expect(authorize.origin + authorize.pathname).toBe(
+      "https://openrouter.ai/auth"
+    );
+    expect(authorize.searchParams.get("code_challenge_method")).toBe("S256");
+    const callback = new URL(authorize.searchParams.get("callback_url") ?? "");
+    expect(callback.origin + callback.pathname).toBe(
+      `${ORIGIN}/v1/accounts/callback/openrouter`
+    );
+    expect(callback.searchParams.get("state")).toBeTruthy();
+    return {
+      callback,
+      challenge: authorize.searchParams.get("code_challenge"),
+    };
+  };
+  // OpenRouter appends the code to the callback URL's own query.
+  const finish = (callback: URL, code?: string) => {
+    if (code) callback.searchParams.set("code", code);
+    return app.request(callback.pathname + callback.search);
+  };
+
+  // Denied and rejected codes link nothing.
+  const denied = await finish((await startConnect()).callback);
+  expect(denied.status).toBe(400);
+  expect(openrouterExchanges).toHaveLength(0);
+  const rejected = await finish((await startConnect()).callback, "bad_code");
+  expect(rejected.status).toBe(400);
+  expect(await rejected.text()).toContain("HTTP 403");
+
+  const { callback, challenge } = await startConnect();
+  const connected = await finish(callback, "good_code");
+  expect(connected.status).toBe(200);
+  expect(await connected.text()).toContain("Connected openrouter");
+  const exchange = openrouterExchanges.at(-1);
+  expect(exchange?.code_challenge_method).toBe("S256");
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(exchange?.code_verifier as string)
+  );
+  expect(toBase64Url(new Uint8Array(digest))).toBe(challenge ?? "");
+
+  const body = { model: "x-ai/some-image-model", prompt: "A lighthouse" };
+  const created = await postJson(
+    "/v1/proxy/request",
+    {
+      upstream_url: "https://openrouter.ai/api/v1/images",
+      method: "POST",
+      body,
+    },
+    { authorization: "Bearer pb_flow_a", "x-forwarded-for": "203.0.113.7" }
+  );
+  expect(created.status).toBe(200);
+  const id = created.json.request_id as string;
+  expect(await (await getPage(`/approve/proxy/${id}`)).text()).toContain(
+    "Generate image with x-ai/some-image-model"
+  );
+  const approved = await approveViaPage({
+    kind: "proxy",
+    id,
+    options: { mode: "once" },
+  });
+  expect(approved.status).toBe(200);
+  const res = await execute("pb_flow_a", id);
+  expect(res.status).toBe(200);
+  const result = (await res.json()) as { data: Array<{ b64_json: string }> };
+  expect(result.data[0]?.b64_json.length).toBe(OPENROUTER_IMAGE.length);
+  expect(openrouterCalls).toEqual([
+    { auth: "Bearer sk-or-v1-test", body: JSON.stringify(body) },
+  ]);
 });
