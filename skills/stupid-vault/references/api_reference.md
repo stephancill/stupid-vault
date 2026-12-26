@@ -145,7 +145,7 @@ Read
   - GitHub: `api.github.com`
   - Spotify: `api.spotify.com`
   - Cloudflare: `api.cloudflare.com/client/v4/*`
-  - OpenRouter: `openrouter.ai/api/v1/` with `chat/completions`, `responses`, `messages`, `embeddings`, `rerank`, `images`, `videos`, `audio`, `models`, `providers`, `generation`, `key` and `credits` (GET/POST; key management, credit purchases, files and stored prompts are blocked)
+  - OpenRouter: `openrouter.ai/api/v1/*`
 - Limits: 256 KiB request body, 1 MiB response, 60 s upstream timeout. OpenRouter: 24 MiB response, 5 min.
 
 Provider selection

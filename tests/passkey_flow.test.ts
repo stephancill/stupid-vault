@@ -57,8 +57,8 @@ let cloudflareTokenCounter = 0;
 // OpenRouter stub: key exchange bodies and inference requests.
 const openrouterExchanges: JsonRecord[] = [];
 const openrouterCalls: Array<{ auth: string; body: string }> = [];
-// Bigger than the default 1 MiB response limit, like a generated image.
-const OPENROUTER_IMAGE = "A".repeat(3 * 1024 * 1024);
+// Bigger than the default 1 MiB response limit, like inline media.
+const OPENROUTER_MEDIA = "A".repeat(3 * 1024 * 1024);
 
 await migrate();
 
@@ -127,7 +127,7 @@ beforeAll(() => {
         auth: new Headers(init?.headers).get("authorization") ?? "",
         body: new TextDecoder().decode(init?.body as Uint8Array),
       });
-      return Response.json({ data: [{ b64_json: OPENROUTER_IMAGE }] });
+      return Response.json({ data: [{ b64_json: OPENROUTER_MEDIA }] });
     }
     if (url.hostname === "web.push.apple.com") {
       pushes.push({
@@ -1327,7 +1327,7 @@ test("cloudflare connects over OAuth and refreshes with rotation", async () => {
   }
 });
 
-test("openrouter connects with PKCE and generates an image", async () => {
+test("openrouter connects with PKCE and proxies large responses", async () => {
   await resetDb();
   await signUpWithKey("pb_flow_a");
   openrouterExchanges.length = 0;
@@ -1377,7 +1377,7 @@ test("openrouter connects with PKCE and generates an image", async () => {
   );
   expect(toBase64Url(new Uint8Array(digest))).toBe(challenge ?? "");
 
-  const body = { model: "x-ai/some-image-model", prompt: "A lighthouse" };
+  const body = { model: "author/model", prompt: "A lighthouse" };
   const created = await postJson(
     "/v1/proxy/request",
     {
@@ -1390,7 +1390,7 @@ test("openrouter connects with PKCE and generates an image", async () => {
   expect(created.status).toBe(200);
   const id = created.json.request_id as string;
   expect(await (await getPage(`/approve/proxy/${id}`)).text()).toContain(
-    "Generate image with x-ai/some-image-model"
+    "OpenRouter POST images (author/model)"
   );
   const approved = await approveViaPage({
     kind: "proxy",
@@ -1401,7 +1401,7 @@ test("openrouter connects with PKCE and generates an image", async () => {
   const res = await execute("pb_flow_a", id);
   expect(res.status).toBe(200);
   const result = (await res.json()) as { data: Array<{ b64_json: string }> };
-  expect(result.data[0]?.b64_json.length).toBe(OPENROUTER_IMAGE.length);
+  expect(result.data[0]?.b64_json.length).toBe(OPENROUTER_MEDIA.length);
   expect(openrouterCalls).toEqual([
     { auth: "Bearer sk-or-v1-test", body: JSON.stringify(body) },
   ]);

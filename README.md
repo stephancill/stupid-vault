@@ -13,7 +13,7 @@ Passkey-controlled permissions gate + proxy API for third-party providers, with 
 - GitHub
 - Spotify
 - Cloudflare
-- OpenRouter (chat models, Grok web/X search, image generation)
+- OpenRouter
 - Generic IMAP email (read-only, via `/v1/email`)
 - Apple release signing: GitHub Actions runs sign and upload TestFlight builds, or sign macOS apps with Developer ID and notarize them (`tools/vault-codesign`), through `/v1/release`, authenticated with GitHub OIDC, while the keys stay in the broker (`docs/APPLE_RELEASE_SESSIONS.md`)
 
