@@ -71,7 +71,7 @@ export const openrouterProxyProvider: ProxyProvider = {
   // Media can come back inline as base64, and models can run for minutes.
   // Responses are buffered, so stay well under the Worker's 128 MB.
   maxResponseBytes: 24 * 1024 * 1024,
-  upstreamTimeoutMs: 5 * 60_000,
+  upstreamTimeoutMs: 4 * 60_000,
 
   // The stored credential is the API key from the PKCE flow; it doesn't rotate.
   async getAuthorizationHeaderValue(params: {

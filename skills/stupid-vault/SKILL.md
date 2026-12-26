@@ -133,7 +133,7 @@ spend the user's credits.
 - Execution is one-time, so save the response to a file: a retry is a new,
   billed request. Generated media can be inline base64; decode it, never print it.
 - Request bodies are limited to 256 KiB (pass large inputs as URLs), responses to
-  24 MiB, and each request to 5 minutes.
+  24 MiB, and each request to 4 minutes.
 
 ## Git Smart-HTTP (Separate from /v1/proxy)
 

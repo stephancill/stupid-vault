@@ -146,7 +146,7 @@ Read
   - Spotify: `api.spotify.com`
   - Cloudflare: `api.cloudflare.com/client/v4/*`
   - OpenRouter: `openrouter.ai/api/v1/*`
-- Limits: 256 KiB request body, 1 MiB response, 60 s upstream timeout. OpenRouter: 24 MiB response, 5 min.
+- Limits: 256 KiB request body, 1 MiB response, 60 s upstream timeout. OpenRouter: 24 MiB response, 4 min.
 
 Provider selection
 

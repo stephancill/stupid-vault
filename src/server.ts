@@ -24,6 +24,9 @@ app.route("/", createApp({ includeGit: true }));
 Bun.serve({
   port: env.PORT,
   fetch: app.fetch,
+  // Executes stay silent until the upstream answers; the 10 s default would
+  // drop them. 255 is the maximum, so provider timeouts must stay below it.
+  idleTimeout: 255,
 });
 
 console.log(`listening on http://localhost:${env.PORT}`);
