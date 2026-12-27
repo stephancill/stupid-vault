@@ -15,7 +15,8 @@ export function githubProvider(): StandardOAuthProviderConfig {
     tokenEndpoint: "https://github.com/login/oauth/access_token",
     clientId: env.GITHUB_OAUTH_CLIENT_ID,
     clientSecret: env.GITHUB_OAUTH_CLIENT_SECRET,
-    scopes: ["repo"],
+    // GitHub rejects pushes that touch .github/workflows without `workflow`.
+    scopes: ["repo", "workflow"],
     pkceRequired: true,
     extraAuthorizeParams: {},
   };
